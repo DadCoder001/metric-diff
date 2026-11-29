@@ -1,5 +1,6 @@
 """Text-generation metrics: BLEU, chrF, ROUGE across sacrebleu, nltk, torchmetrics, evaluate, rouge-score."""
 
+import numpy as np
 import pytest
 
 pytest.importorskip("sacrebleu")
@@ -174,3 +175,27 @@ def test_cli_text_line_count_mismatch(tmp_path, capsys):
     (tmp_path / "ref.txt").write_text("a\n", encoding="utf-8")
     assert main(["bleu", "--true", str(tmp_path / "ref.txt"), "--pred", str(tmp_path / "hyp.txt")]) == 2
     assert "has 1 lines" in capsys.readouterr().err
+
+
+def test_non_latin_note_ignores_symbols_and_accents():
+    from metric_diff.text import _non_latin_letters
+
+    assert not _non_latin_letters("café costs €5 – “quoted”, Łódź, straße")
+    assert _non_latin_letters("東京") and _non_latin_letters("Привет")
+
+
+def test_evaluate_rouge_is_a_bootstrap_estimate():
+    # evaluate's default (use_aggregator=True) is a randomly resampled estimate, so a test can't rely on
+    # it differing; check the alignment instead: the plain mean matches rouge-score exactly.
+    pytest.importorskip("evaluate")
+    from metric_diff.text import EvaluateRougeBootstrap, _rouge
+
+    rng = np.random.default_rng(0)
+    words = "the cat sat on a mat while dogs ran far away from home today".split()
+    refs = [(" ".join(rng.choice(words, 12)),) for _ in range(40)]
+    hyps = [" ".join(rng.choice(words, 10)) for _ in range(40)]
+    for metric in ("rouge1", "rougeL"):
+        mean = _rouge("evaluate", metric, refs, hyps, {"evaluate_rouge_mean": True})
+        assert mean == pytest.approx(_rouge("rouge_score", metric, refs, hyps, {}), abs=1e-9)
+    r = compare("rouge1", [r[0] for r in refs], hyps, backends=["rouge_score", "evaluate"])
+    assert EvaluateRougeBootstrap().relevant(r.case, "rouge1")

@@ -145,8 +145,9 @@ def test_top_k_needs_scores():
 @pytest.mark.parametrize("kwargs,msg", [
     (dict(num_classes=2), "contains label"),
     (dict(settings={"jax": {"average": "macro"}}), "not being compared"),
-    (dict(settings={"sklearn": {"ignore_index": -100}}), "unknown setting"),
-    (dict(average="samples"), "average must be"),
+    (dict(settings={"sklearn": {"ignore_classes": -100}}), "unknown setting"),
+    (dict(average="binary"), "average must be"),
+    (dict(average="samples"), "multilabel data only"),
     (dict(threshold=1.5), "between 0 and 1"),
 ])
 def test_invalid_settings(kwargs, msg):
@@ -184,7 +185,7 @@ def test_supported_averages_table_matches_installed_libraries():
     for b in resolve(None):
         if "classification" not in b.tasks:
             continue
-        for metric, expected in SUPPORTED_AVERAGES[b.name].items():
+        for metric, expected in SUPPORTED_AVERAGES.get(b.name, {}).items():  # none: no averaging
             works = set()
             for avg in ("micro", "macro", "weighted"):
                 yt, yp = _final_inputs(metric, case, case.y_true, case.y_pred)

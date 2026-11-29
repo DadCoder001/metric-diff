@@ -10,9 +10,10 @@ import numpy as np
 
 from . import backends as _backends
 from .detectors import DETECTORS, Detector, notes_for
-from .inputs import (LABEL_METRICS, REGRESSION_METRICS, SEGMENTATION_KEYS, SEGMENTATION_METRICS,
-                     RETRIEVAL_KEYS, RETRIEVAL_METRICS, SETTING_KEYS, TEXT_KEYS, TEXT_METRICS, Case,
-                     make_settings, normalise_metric, prepare, prepare_regression, prepare_segmentation)
+from .inputs import (LABEL_METRICS, MULTILABEL_METRICS, NO_AVERAGE_METRICS, PROBABILITY_METRICS,
+                     REGRESSION_METRICS, SEGMENTATION_KEYS, SEGMENTATION_METRICS, RETRIEVAL_KEYS,
+                     RETRIEVAL_METRICS, SETTING_KEYS, TEXT_KEYS, TEXT_METRICS, Case, make_settings,
+                     normalise_metric, prepare, prepare_regression, prepare_segmentation)
 
 
 @dataclass
@@ -140,9 +141,11 @@ def unsupported(case: Case, metric: str, name: str, opts: dict) -> str | None:
     if reason:
         return reason
     avg = opts.get("average")
-    if case.task != "multiclass" or avg is None or avg != case.settings.value(name, "average"):
+    if case.task not in ("multiclass", "multilabel") or avg is None or avg != case.settings.value(name, "average"):
         return None
-    supported = _backends.SUPPORTED_AVERAGES.get(name, {}).get(metric)
+    table = (_backends.SUPPORTED_AVERAGES_MULTILABEL if case.task == "multilabel"
+             else _backends.SUPPORTED_AVERAGES)
+    supported = table.get(name, {}).get(metric)
     if supported is not None and avg not in supported:
         return f"no average={avg!r} for {metric} (supports {', '.join(sorted(supported))})"
     return None
@@ -187,7 +190,8 @@ def resolve_for(metric: str, names: list[str] | None):
     """Backends to compare: the ones named, or every installed one that covers this task."""
     bks = _backends.resolve(names)
     if names is None:
-        bks = [b for b in bks if task_of(metric) in b.tasks]
+        bks = [b for b in bks if task_of(metric) in b.tasks
+               and metric in _backends.ONLY_METRICS.get(b.name, (metric,))]
         if task_of(metric) in ("text", "ranking"):
             from .ranking import SUPPORTS as RANKING
             from .text import SUPPORTS as TEXT
@@ -246,9 +250,9 @@ def build_case(metric, y_true, y_pred, bks, *, average=None, threshold=None, pos
     if metric in SEGMENTATION_METRICS:
         other = {k for k in SETTING_KEYS if s.values(k)} - set(SEGMENTATION_KEYS)
         if other or pos_label is not None:
-            raise ValueError("segmentation metrics take include_background, aggregation and "
-                             f"num_classes only (got {sorted(other) or ['pos_label']})")
-        case = prepare_segmentation(y_true, y_pred, num_classes)
+            raise ValueError("segmentation metrics take include_background, aggregation, ignore_index "
+                             f"and num_classes only (got {sorted(other) or ['pos_label']})")
+        case = prepare_segmentation(y_true, y_pred, num_classes, ignore_index=s.values("ignore_index"))
         return dataclasses.replace(case, settings=s, backends=names)
     if seg_keys:
         raise ValueError(f"{sorted(seg_keys)} apply to segmentation metrics (dice, iou) only")
@@ -258,6 +262,7 @@ def build_case(metric, y_true, y_pred, bks, *, average=None, threshold=None, pos
                              "apply to classification metrics only")
         return dataclasses.replace(prepare_regression(y_true, y_pred), backends=names)
     case = prepare(y_true, y_pred, pos_label=pos_label, num_classes=num_classes)
+    _check_classification_settings(metric, case, s)
     if s.values("top_k"):
         if metric != "accuracy":
             raise ValueError("top_k is supported for accuracy only")
@@ -268,6 +273,28 @@ def build_case(metric, y_true, y_pred, bks, *, average=None, threshold=None, pos
     return dataclasses.replace(case, settings=s, backends=names)
 
 
+def _check_classification_settings(metric: str, case: Case, s) -> None:
+    multilabel = case.task == "multilabel"
+    if multilabel and metric not in MULTILABEL_METRICS:
+        raise ValueError(f"{metric} is not supported for multilabel data yet "
+                         f"(supported: {', '.join(MULTILABEL_METRICS)})")
+    if s.values("exact_match") and not (multilabel and metric == "accuracy"):
+        raise ValueError("exact_match applies to multilabel accuracy only")
+    if multilabel and metric == "accuracy" and s.values("average"):
+        raise ValueError("average does not apply to multilabel accuracy; use exact_match=True "
+                         "(subset accuracy) or exact_match=False (per label)")
+    if "samples" in s.values("average") and not multilabel:
+        raise ValueError("average='samples' applies to multilabel data only")
+    if s.values("weights") and metric != "cohen_kappa":
+        raise ValueError("weights applies to cohen_kappa only")
+    if metric in NO_AVERAGE_METRICS and s.values("average"):
+        raise ValueError(f"{metric} has no averaging: it is one number over all classes")
+    if metric in PROBABILITY_METRICS and (s.values("threshold") or s.values("zero_division")):
+        raise ValueError(f"{metric} is computed on probabilities: threshold and zero_division don't apply")
+    if s.values("n_bins") and metric != "ece":
+        raise ValueError("n_bins applies to ece only")
+
+
 def compare(metric: str, y_true, y_pred, *, average: str | None = None,
             threshold: float | None = None, pos_label=None, num_classes: int | None = None,
             zero_division=None, top_k: int | None = None, include_background: bool | None = None,
@@ -275,13 +302,16 @@ def compare(metric: str, y_true, y_pred, *, average: str | None = None,
             smooth: bool | None = None, lowercase: bool | None = None,
             word_order: int | None = None, use_stemmer: bool | None = None,
             empty_queries: str | None = None, adaptive_k: bool | None = None,
+            exact_match: bool | None = None, weights: str | None = None,
+            ignore_index: int | None = None, n_bins: int | None = None,
             settings: dict[str, dict] | None = None, backends: list[str] | None = None,
             rtol: float = 1e-4, atol: float = 1e-6) -> Report:
     """Compute ``metric`` with every installed library and explain any disagreement.
 
     Parameters
     ----------
-    metric: classification: accuracy, precision, recall, f1, auroc, average_precision;
+    metric: classification: accuracy, precision, recall, f1, auroc, average_precision, mcc,
+        cohen_kappa, balanced_accuracy, specificity; probabilities: brier, log_loss, ece;
         regression: r2, mae, mse, rmse, mape; segmentation: dice, iou; text generation: bleu,
         chrf, rouge1, rouge2, rougeL, rougeLsum; ranking: ndcg, map, mrr, precision_at_k,
         recall_at_k, hit_rate (aliases accepted).
@@ -290,9 +320,11 @@ def compare(metric: str, y_true, y_pred, *, average: str | None = None,
         y_pred = generated texts (one string per sample).
         Ranking inputs: one row per query, y_true = relevance of each candidate (0 = not
         relevant), y_pred = scores; a 2-D array, or a list of 1-D arrays of different lengths.
-    y_true: classification: 1-D integer labels. Regression: 1-D values, or 2-D for multi-output.
+    y_true: classification: 1-D integer labels, or 2-D (n_samples, n_labels) of 0/1 for multilabel.
+        Regression: 1-D values, or 2-D for multi-output.
     y_pred: classification: 1-D labels or binary scores, or 2-D (n_samples, n_classes)
-        multiclass scores. Regression: same shape as y_true.
+        multiclass scores; multilabel: the same shape as y_true (0/1 labels or scores).
+        Regression: same shape as y_true.
         Lists, numpy arrays and torch tensors are accepted.
     average: "micro", "macro" or "weighted", passed to every library (multiclass).
     threshold: decision threshold for binary label metrics, passed to every library.
@@ -310,10 +342,14 @@ def compare(metric: str, y_true, y_pred, *, average: str | None = None,
     lowercase: bleu/chrf: compare lowercased text.
     word_order: chrf: 0 for chrF, 2 for chrF++.
     use_stemmer: rouge: Porter stemming.
+    exact_match: multilabel accuracy: True = subset accuracy (every label right), False = per label.
+    weights: cohen_kappa: "linear" or "quadratic" weighting (default unweighted).
+    ignore_index: segmentation: target label whose pixels are left out (e.g. 255).
+    n_bins: ece: number of equal-width confidence bins (default 15 in every library).
     settings: per-library overrides, e.g. ``{"sklearn": {"average": "weighted"}}``, to
         reproduce code that calls each library differently.
     backends: subset of the library names (sklearn, torchmetrics, torcheval, keras, evaluate, monai,
-        sacrebleu, nltk, rouge_score, pytrec_eval); default = every installed library that covers the metric.
+        sacrebleu, nltk, rouge_score, pytrec_eval, uncertainty_calibration); default = every installed library that covers the metric.
     """
     metric = normalise_metric(metric)
     bks = resolve_for(metric, backends)
@@ -323,7 +359,8 @@ def compare(metric: str, y_true, y_pred, *, average: str | None = None,
                       top_k=top_k, include_background=include_background, aggregation=aggregation,
                       settings=settings, tokenize=tokenize, smooth=smooth, lowercase=lowercase,
                       word_order=word_order, use_stemmer=use_stemmer, empty_queries=empty_queries,
-                      adaptive_k=adaptive_k)
+                      adaptive_k=adaptive_k, exact_match=exact_match, weights=weights,
+                      ignore_index=ignore_index, n_bins=n_bins)
 
     results = _run(bks, metric, case)
     status = _status(results, rtol, atol)

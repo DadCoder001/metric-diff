@@ -244,6 +244,10 @@ def _rouge(name, metric, refs, preds, opts):
     if name == "evaluate":
         from .backends import _load_evaluate
 
+        if opts.get("evaluate_rouge_mean"):  # the plain mean over texts, as the other libraries report
+            out = _load_evaluate("rouge").compute(predictions=preds, references=[list(r) for r in refs],
+                                                  rouge_types=[metric], use_stemmer=stem, use_aggregator=False)
+            return float(np.mean(out[metric]))
         out = _load_evaluate("rouge").compute(predictions=preds, references=[list(r) for r in refs],
                                               rouge_types=[metric], use_stemmer=stem)
         return float(out[metric])
@@ -504,6 +508,25 @@ class RougeLsumSentences(Detector):
                 "as the CNN/DailyMail summarisation papers do.")
 
 
+class EvaluateRougeBootstrap(Detector):
+    key = "evaluate_rouge_bootstrap"
+    title = "evaluate reports a bootstrap estimate of ROUGE, not the mean"
+    requires = "evaluate"
+    affects = frozenset({"evaluate"})
+    opts = {"evaluate_rouge_mean": True}
+
+    def relevant(self, case, metric):
+        return case.task == "text" and metric in ROUGE and case.n_samples > 1
+
+    def explain(self, case, metric, backends):
+        return ("evaluate's rouge metric defaults to use_aggregator=True: it resamples the per-text scores "
+                "1,000 times (rouge-score's BootstrapAggregator, drawing from numpy's global random generator) "
+                "and reports the middle of that confidence interval. rouge-score and torchmetrics report the "
+                "plain mean over texts, so evaluate is off by a small amount that can change between runs.",
+                "Pass use_aggregator=False to evaluate and average the per-text scores yourself "
+                "(np.mean(result['rougeL'])), or use rouge-score or torchmetrics.")
+
+
 def _sentences(text: str) -> list[str]:
     try:
         import nltk
@@ -518,18 +541,22 @@ def _newlines(text: str) -> str:
 
 
 TEXT_DETECTORS = [TextScale(), BleuTokenize(), BleuSmoothing(), TextAggregation(), ChrfWordOrder(),
-                  ChrfAveraging(), TextLowercase(), RougeStemmer(), NltkShortHypotheses(), RougeLsumSentences()]
+                  ChrfAveraging(), TextLowercase(), RougeStemmer(), NltkShortHypotheses(), RougeLsumSentences(),
+                  EvaluateRougeBootstrap()]
 
 
 # ---------------------------------------------------------------- notes
 
-_NON_LATIN = re.compile(r"[^\x00-ɏ\s]")
+def _non_latin_letters(text: str) -> bool:
+    """Letters outside the Latin script (CJK, Cyrillic, Arabic, Thai, ...). Symbols, punctuation and
+    accented Latin letters (é, ß, ł) don't count."""
+    return any(c.isalpha() and not (c <= "\u024f" or "\u1e00" <= c <= "\u1eff") for c in text)
 
 
 def notes(case: Case, metric: str) -> list[str]:
     out = []
     texts = list(case.y_pred) + [s for r in case.y_true for s in r]
-    non_latin = sum(bool(_NON_LATIN.search(t)) for t in texts)
+    non_latin = sum(_non_latin_letters(t) for t in texts)
     if metric in ROUGE and non_latin:
         out.append("some texts contain non-Latin characters: rouge-score, torchmetrics and evaluate keep "
                    "only a-z and 0-9 by default, so those characters are dropped and scores can be 0 "

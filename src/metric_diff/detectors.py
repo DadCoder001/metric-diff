@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from .backends import DEFAULT_AVERAGE
-from .inputs import LABEL_METRICS, RANKING_METRICS, Case
+from .backends import DEFAULT_AVERAGE, DEFAULT_AVERAGE_MULTILABEL
+from .inputs import LABEL_METRICS, NO_AVERAGE_METRICS, PROBABILITY_METRICS, RANKING_METRICS, Case
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -21,6 +21,13 @@ def _softmax(x: np.ndarray) -> np.ndarray:
     z = x.astype(np.float64) - x.max(axis=1, keepdims=True)
     e = np.exp(z)
     return e / e.sum(axis=1, keepdims=True)
+
+
+def _rank01(y_pred: np.ndarray) -> np.ndarray:
+    """Monotone rescale into (0, 1] (per column for multilabel): rankings unchanged, nothing saturates."""
+    from scipy.stats import rankdata
+
+    return rankdata(y_pred, method="average", axis=0) / len(y_pred)
 
 
 def _fmt_set(values) -> str:
@@ -97,7 +104,8 @@ class RowNormalisation(Detector):
     title = "Class probabilities do not sum to 1"
 
     def relevant(self, case, metric):
-        if not (case.task == "multiclass" and case.pred_kind == "probs" and metric in RANKING_METRICS):
+        if not (case.task == "multiclass" and case.pred_kind == "probs"
+                and (metric in RANKING_METRICS or metric == "log_loss")):
             return False
         return not np.allclose(case.y_pred.sum(axis=1), 1.0, atol=1e-6)
 
@@ -107,10 +115,14 @@ class RowNormalisation(Detector):
         return y_true, y_pred / s
 
     def explain(self, case, metric, backends):
-        detail = (
-            "The rows of y_pred are in [0, 1] but do not sum to 1. sklearn requires probabilities "
-            "that sum to 1 for multiclass AUROC and raises; torch libraries accept them as-is."
-        )
+        if metric == "log_loss":
+            detail = ("The rows of y_pred are in [0, 1] but do not sum to 1. sklearn's log_loss requires "
+                      "probabilities that sum to 1 and raises; Keras divides each row by its sum first.")
+        else:
+            detail = (
+                "The rows of y_pred are in [0, 1] but do not sum to 1. sklearn requires probabilities "
+                "that sum to 1 for multiclass AUROC and raises; torch libraries accept them as-is."
+            )
         fix = "Normalise each row (p / p.sum(axis=1, keepdims=True)) or use softmax outputs."
         return detail, fix
 
@@ -120,12 +132,25 @@ class Softmax(Detector):
     title = "Multiclass logits vs probabilities"
 
     def relevant(self, case, metric):
-        return case.task == "multiclass" and case.pred_kind == "logits" and metric in RANKING_METRICS
+        return (case.task == "multiclass" and case.pred_kind == "logits"
+                and (metric in RANKING_METRICS or metric in ("log_loss", "ece")))
 
     def transform(self, y_true, y_pred, case):
         return y_true, _softmax(y_pred)
 
     def explain(self, case, metric, backends):
+        if metric == "ece":
+            detail = ("The scores are logits (values outside [0, 1]). torchmetrics applies softmax before "
+                      "taking the top-class confidence; uncertainty-calibration uses the largest raw logit as "
+                      "the confidence, which can give an ECE above 1.")
+            return detail, "Apply softmax yourself first: torch.softmax(logits, dim=1)."
+        if metric == "log_loss":
+            detail = ("The scores are logits (values outside [0, 1]). sklearn's log_loss needs "
+                      "probabilities and raises; Keras CategoricalCrossentropy treats its input as "
+                      "probabilities unless from_logits=True, so it divides by the row sum and clips.")
+            fix = ("Apply softmax first (torch.softmax(logits, dim=1)), or use "
+                   "keras.metrics.CategoricalCrossentropy(from_logits=True).")
+            return detail, fix
         detail = (
             "The scores are logits (values outside [0, 1]). torchmetrics applies softmax "
             "automatically, torcheval ranks the raw logits per class (which changes one-vs-rest "
@@ -143,7 +168,8 @@ class BinaryLogits(Detector):
     reference = "Lightning-AI/torchmetrics#2329"
 
     def relevant(self, case, metric):
-        return case.task == "binary" and case.pred_kind == "logits" and metric in LABEL_METRICS
+        return (case.task in ("binary", "multilabel") and case.pred_kind == "logits"
+                and metric in LABEL_METRICS)
 
     def transform(self, y_true, y_pred, case):
         return y_true, _sigmoid(y_pred)
@@ -176,16 +202,14 @@ class SigmoidSaturation(Detector):
         return raw, len(np.unique(squashed.astype(np.float32)))
 
     def relevant(self, case, metric):
-        if not (case.task == "binary" and case.pred_kind == "logits" and metric in RANKING_METRICS):
+        if not (case.task in ("binary", "multilabel") and case.pred_kind == "logits"
+                and metric in RANKING_METRICS):
             return False
         raw, squashed = self._collapsed(case)
         return squashed < raw
 
     def transform(self, y_true, y_pred, case):
-        from scipy.stats import rankdata
-
-        # Monotone rescale into (0, 1]: ranking metrics are unchanged, nothing saturates.
-        return y_true, rankdata(y_pred, method="average") / len(y_pred)
+        return y_true, _rank01(y_pred)
 
     def explain(self, case, metric, backends):
         raw, squashed = self._collapsed(case)
@@ -218,7 +242,8 @@ class ThresholdMismatch(Detector):
     title = "Different decision thresholds"
 
     def relevant(self, case, metric):
-        if not (case.task == "binary" and case.pred_kind != "labels" and metric in LABEL_METRICS):
+        if not (case.task in ("binary", "multilabel") and case.pred_kind != "labels"
+                and metric in LABEL_METRICS):
             return False
         return len(set(_thresholds_by_backend(case).values())) > 1
 
@@ -241,7 +266,8 @@ class ThresholdTie(Detector):
         return case.y_pred if case.pred_kind == "probs" else _sigmoid(case.y_pred)
 
     def relevant(self, case, metric):
-        if not (case.task == "binary" and case.pred_kind != "labels" and metric in LABEL_METRICS):
+        if not (case.task in ("binary", "multilabel") and case.pred_kind != "labels"
+                and metric in LABEL_METRICS):
             return False
         return bool(np.any(self._probs(case) == _threshold(case)))
 
@@ -294,7 +320,7 @@ class AbsentClasses(Detector):
         return np.union1d(case.y_true, pred)
 
     def relevant(self, case, metric):
-        return (case.task == "multiclass" and metric in LABEL_METRICS and metric != "accuracy"
+        return (case.task == "multiclass" and metric in ("precision", "recall", "f1")
                 and case.settings.explicit_classes and len(self._present(case)) < case.num_classes)
 
     def transform(self, y_true, y_pred, case):
@@ -327,12 +353,11 @@ class KerasLogits(Detector):
     requires = "keras"
 
     def relevant(self, case, metric):
-        return case.task == "binary" and case.pred_kind == "logits" and metric in RANKING_METRICS
+        return (case.task in ("binary", "multilabel") and case.pred_kind == "logits"
+                and metric in RANKING_METRICS)
 
     def transform(self, y_true, y_pred, case):
-        from scipy.stats import rankdata
-
-        return y_true, rankdata(y_pred, method="average") / len(y_pred)
+        return y_true, _rank01(y_pred)
 
     def explain(self, case, metric, backends):
         detail = ("The scores are logits (values outside [0, 1]). keras.metrics.AUC treats its "
@@ -388,9 +413,14 @@ class KerasF1Threshold(Detector):
     opts = {"threshold": 0.5}
 
     def relevant(self, case, metric):
-        return case.task == "binary" and metric == "f1"
+        return case.task in ("binary", "multilabel") and metric == "f1"
 
     def explain(self, case, metric, backends):
+        if case.task == "multilabel":
+            detail = ("keras.metrics.F1Score(threshold=None) treats the columns as mutually exclusive "
+                      "classes and marks only the highest-scoring label of each sample as positive, so "
+                      "samples with several labels lose all but one.")
+            return detail, "Pass a threshold: keras.metrics.F1Score(threshold=0.5)."
         detail = ("keras.metrics.F1Score(threshold=None) assumes one column per class and marks "
                   "the highest column of each sample as positive. With a single binary column, "
                   "every sample counts as positive.")
@@ -683,8 +713,12 @@ class Averaging(Detector):
         return {b: case.settings.value(b, "average") for b in case.backends}
 
     def relevant(self, case, metric):
-        if case.task != "multiclass":
+        if case.task not in ("multiclass", "multilabel"):
             return False
+        if metric in NO_AVERAGE_METRICS or metric in PROBABILITY_METRICS:
+            return False
+        if case.task == "multilabel" and metric == "accuracy":
+            return False  # subset vs per-label accuracy has its own detector
         values = set(self._effective(case).values())
         return len(values) > 1 or values == {None}
 
@@ -693,33 +727,342 @@ class Averaging(Detector):
         if common is not None:
             target = common
         else:  # every library supports micro accuracy, and macro for the rest
-            target = "micro" if metric == "accuracy" else "macro"
+            target = "micro" if metric == "accuracy" and case.task == "multiclass" else "macro"
         return {"average": target, "multi_class": "ovr"}
 
     def explain(self, case, metric, backends):
         lines = []
+        table = DEFAULT_AVERAGE_MULTILABEL if case.task == "multilabel" else DEFAULT_AVERAGE
         for b, v in self._effective(case).items():
             if v is not None:
                 lines.append(f"{b}: average={v!r} (your setting)")
-            elif b in DEFAULT_AVERAGE:
-                lines.append(f"{b}: {DEFAULT_AVERAGE[b][metric]}")
-        detail = "The libraries average per-class scores differently: " + "; ".join(lines) + "."
+            elif metric in table.get(b, {}):
+                lines.append(f"{b}: {table[b][metric]}")
+        what = "per-label" if case.task == "multilabel" else "per-class"
+        detail = f"The libraries average {what} scores differently: " + "; ".join(lines) + "."
         fix = 'Pass the same averaging explicitly to every library, e.g. average="macro" (or "micro").'
         if metric == "accuracy":
             fix += " Macro accuracy in sklearn is balanced_accuracy_score."
-        if "keras" in backends and metric in ("precision", "recall"):
+        if "keras" in backends and metric in ("precision", "recall") and case.task == "multiclass":
             fix += " In Keras use top_k=1 so the predicted class is the argmax."
+        if "keras" in backends and case.task == "multilabel" and metric in RANKING_METRICS:
+            fix += " In Keras use AUC(multi_label=True, num_labels=...) for the macro average."
         if metric == "auroc":
             fix += ' sklearn also needs multi_class="ovr".' + (" With two score columns (a binary model with a softmax head), give sklearn the "
                     "positive-class column instead: roc_auc_score(y, scores[:, 1])." if case.num_classes == 2 else "")
         return detail, fix
 
 
+def _label_sets(case: Case) -> list[np.ndarray]:
+    """The predicted labels under each library's convention (>= or > the threshold)."""
+    p = case.y_pred
+    if case.pred_kind == "labels":
+        return [p]
+    if case.task == "multiclass":
+        return [p.argmax(axis=1)]
+    probs = p if case.pred_kind == "probs" else _sigmoid(p)
+    t = _threshold(case)
+    return [(probs >= t).astype(np.int64), (probs > t).astype(np.int64)]
+
+
+class ProbabilityLogits(Detector):
+    key = "probability_logits"
+    title = "Logits where probabilities are expected"
+
+    def relevant(self, case, metric):
+        return case.task == "binary" and case.pred_kind == "logits" and metric in PROBABILITY_METRICS
+
+    def transform(self, y_true, y_pred, case):
+        return y_true, _sigmoid(y_pred)
+
+    def explain(self, case, metric, backends):
+        if metric == "ece":
+            detail = ("The scores are logits (values outside [0, 1]), but ECE compares confidences with "
+                      "accuracy. torchmetrics applies sigmoid first; uncertainty-calibration uses the raw values "
+                      "as confidences, which can give an ECE above 1.")
+            return detail, "Apply sigmoid yourself before computing ECE: torch.sigmoid(logits)."
+        detail = (f"The scores are logits (values outside [0, 1]), but {metric} is defined on probabilities. "
+                  "sklearn raises")
+        detail += (", and Keras BinaryCrossentropy clips them to [1e-7, 1 - 1e-7] unless from_logits=True."
+                   if "keras" in backends else ".")
+        fix = ("Apply sigmoid first (torch.sigmoid(logits)), or use "
+               "keras.metrics.BinaryCrossentropy(from_logits=True).")
+        return detail, fix
+
+
+_KERAS_EPS = 1e-7
+# Keras clips in float32, where 1 - 1e-7 rounds to 0.99999988.
+_KERAS_LO, _KERAS_HI = float(np.float32(_KERAS_EPS)), float(np.float32(1 - _KERAS_EPS))
+
+
+class LogLossClipping(Detector):
+    key = "log_loss_clipping"
+    title = "Probabilities of exactly 0 or 1"
+    requires = "keras"
+
+    def _probs(self, case):
+        p = case.y_pred.astype(np.float64)
+        if case.task == "multiclass" and p.ndim == 1:
+            p = np.eye(case.num_classes)[case.y_pred]
+        return p
+
+    def _n(self, case) -> int:
+        p = self._probs(case)
+        return int(np.sum((p < _KERAS_EPS) | (p > 1 - _KERAS_EPS)))
+
+    def relevant(self, case, metric):
+        return metric == "log_loss" and case.pred_kind != "logits" and self._n(case) > 0
+
+    def transform(self, y_true, y_pred, case):
+        p = y_pred.astype(np.float64)
+        if case.task == "multiclass" and p.ndim == 1:
+            p = np.eye(case.num_classes)[y_pred]
+        return y_true, np.clip(p, _KERAS_LO, _KERAS_HI)
+
+    def explain(self, case, metric, backends):
+        detail = (f"{self._n(case)} predicted probabilities are 0 or 1 (or within 1e-7 of them), and "
+                  "log(0) is infinite, so every library clips: sklearn to about 2.2e-16 (float64 machine "
+                  "epsilon), Keras to 1e-7. One confident wrong prediction then costs 36.0 in sklearn "
+                  "but 16.1 in Keras, so the averages differ.")
+        if case.pred_kind == "labels":
+            detail += " Here y_pred are hard labels, which are all 0 or 1."
+        fix = ("Log loss is meant for probabilities: pass the model's probabilities, not rounded labels. "
+               "If you need the same number everywhere, clip first: np.clip(p, 1e-7, 1 - 1e-7).")
+        return detail, fix
+
+
+def _confidences(case: Case) -> np.ndarray:
+    """What ECE bins: the positive-class probability (binary) or the top-class probability."""
+    p = case.y_pred.astype(np.float64)
+    if case.task == "multiclass":
+        p = np.eye(case.num_classes)[case.y_pred] if p.ndim == 1 else p
+        return p.max(axis=1)
+    return p
+
+
+def _n_bins(case: Case) -> int:
+    return case.settings.common.get("n_bins", 15)
+
+
+def _float32_edges(n_bins: int) -> np.ndarray:
+    """torchmetrics' bin boundaries: torch.linspace(0, 1, n_bins + 1) in float32."""
+    return np.linspace(0, 1, n_bins + 1, dtype=np.float32).astype(np.float64)
+
+
+class EceBinEdges(Detector):
+    key = "ece_bin_edges"
+    title = "Confidences exactly on a bin edge"
+
+    def _on_edge(self, case):
+        conf = _confidences(case)
+        edges = _float32_edges(_n_bins(case))[1:-1]
+        return np.any(np.abs(conf[:, None] - edges[None, :]) < 1e-7, axis=1)
+
+    def relevant(self, case, metric):
+        return (metric == "ece" and case.pred_kind != "logits"
+                and {"torchmetrics", "uncertainty_calibration"} <= set(case.backends)
+                and bool(self._on_edge(case).any()))
+
+    def transform(self, y_true, y_pred, case):
+        # Move each on-edge confidence one float32 step above the edge: every library then puts it in
+        # the upper bin, and the value changes by about 6e-8.
+        p = y_pred.astype(np.float64)
+        if case.task == "multiclass" and p.ndim == 1:
+            p = np.eye(case.num_classes)[y_pred]
+        edges = _float32_edges(_n_bins(case))[1:-1]
+        conf = p if p.ndim == 1 else p.max(axis=1)
+        new = conf.copy()
+        for e in edges:
+            on = np.abs(conf - e) < 1e-7
+            new[on] = float(np.nextafter(np.float32(e), np.float32(2)))
+        if p.ndim == 1:
+            return y_true, new
+        p = p.copy()
+        p[np.arange(len(p)), p.argmax(axis=1)] = new
+        return y_true, p
+
+    def explain(self, case, metric, backends):
+        n, bins = int(self._on_edge(case).sum()), _n_bins(case)
+        detail = (f"{n} confidence(s) fall exactly on an edge between two of the {bins} bins (e.g. 0.5 or "
+                  "0.6). torchmetrics puts such a value in the upper bin (bins [a, b)); uncertainty-calibration "
+                  "puts it in the lower one (bins (a, b]), so the bins average different samples. Rounded "
+                  "probabilities and small datasets hit edges often.")
+        fix = ("ECE depends on the binning: report the library and n_bins, or use more precise probabilities. "
+               "A binning-free alternative such as the Brier score avoids the problem.")
+        return detail, fix
+
+
+class EceBins(Detector):
+    key = "ece_n_bins"
+    title = "Different number of bins"
+
+    def _per_backend(self, case):
+        return {b: case.settings.value(b, "n_bins", 15) for b in case.backends}
+
+    def relevant(self, case, metric):
+        return metric == "ece" and len(set(self._per_backend(case).values())) > 1
+
+    def options(self, case, metric):
+        return {"n_bins": _n_bins(case)}
+
+    def explain(self, case, metric, backends):
+        per = "; ".join(f"{b}: {v}" for b, v in self._per_backend(case).items())
+        detail = (f"ECE averages |confidence - accuracy| over bins, and the libraries were called with "
+                  f"different numbers of bins ({per}). Both default to 15.")
+        return detail, "Use the same n_bins everywhere and report it with the ECE."
+
+
+class MccDegenerate(Detector):
+    affects = frozenset({"torchmetrics"})
+    key = "mcc_single_class"
+    title = "MCC when everything is one class"
+    opts = {"mcc_degenerate_zero": True}
+
+    def relevant(self, case, metric):
+        if metric != "mcc" or "torchmetrics" not in case.backends:
+            return False
+        classes = np.unique(case.y_true)
+        return len(classes) == 1 and any(set(np.unique(p).tolist()) == {int(classes[0])}
+                                         for p in _label_sets(case))
+
+    def explain(self, case, metric, backends):
+        c = int(np.unique(case.y_true)[0])
+        detail = (f"Every target and every prediction is class {c}, so MCC is 0/0 (undefined). sklearn"
+                  + (" and evaluate return" if "evaluate" in backends else " returns")
+                  + " 0.0; torchmetrics returns 1.0, a perfect score.")
+        fix = ("MCC says nothing when only one class occurs: evaluate on data that contains both "
+               "classes, or report the metric as undefined for this split.")
+        return detail, fix
+
+
+class BalancedAccuracyAbsent(Detector):
+    affects = frozenset({"torchmetrics"})
+    key = "balanced_accuracy_absent"
+    title = "Predicted classes that never occur in y_true"
+    opts = {"balanced_true_classes_only": True}
+
+    def _extra(self, case) -> list[int]:
+        true = set(np.unique(case.y_true).tolist())
+        pred = set().union(*(set(np.unique(p).tolist()) for p in _label_sets(case)))
+        return sorted(pred - true)
+
+    def relevant(self, case, metric):
+        return (metric == "balanced_accuracy" and "torchmetrics" in case.backends
+                and bool(self._extra(case)))
+
+    def explain(self, case, metric, backends):
+        extra = self._extra(case)
+        others = " and ".join(b for b in ("sklearn", "torcheval") if b in backends) or "sklearn"
+        detail = (f"Class(es) {extra} are predicted but never occur in y_true. {others} average the recall "
+                  "of the classes in y_true only (sklearn warns); torchmetrics' macro accuracy also counts "
+                  "each predicted-only class, with recall 0, which lowers the score.")
+        fix = ("Balanced accuracy is defined over the true classes. In torchmetrics compute "
+               "average='none' and average the classes that occur in y_true.")
+        return detail, fix
+
+
+_EXACT_MATCH_DEFAULT = {"sklearn": True, "evaluate": True, "torcheval": True,
+                        "torchmetrics": False, "keras": False}
+
+
+class MultilabelAccuracyKind(Detector):
+    key = "multilabel_accuracy"
+    title = "Subset accuracy vs per-label accuracy"
+
+    def _effective(self, case):
+        return {b: case.settings.value(b, "exact_match", _EXACT_MATCH_DEFAULT.get(b, True))
+                for b in case.backends}
+
+    def relevant(self, case, metric):
+        return (case.task == "multilabel" and metric == "accuracy"
+                and len(set(self._effective(case).values())) > 1)
+
+    def options(self, case, metric):
+        return {"exact_match": case.settings.common.get("exact_match", True)}
+
+    def explain(self, case, metric, backends):
+        eff = self._effective(case)
+        subset = [b for b, v in eff.items() if v]
+        per = [b for b, v in eff.items() if not v]
+        detail = ("On multilabel data 'accuracy' means two different things. Subset (exact-match) accuracy "
+                  "counts a sample as correct only if every label is right"
+                  + (f" ({', '.join(subset)})" if subset else "")
+                  + "; per-label accuracy scores every (sample, label) cell separately"
+                  + (f" ({', '.join(per)})" if per else "")
+                  + f". With {case.num_classes} labels the per-label number is usually much higher.")
+        fix = ("Say which one you report. Subset: sklearn accuracy_score, torchmetrics MultilabelExactMatch, "
+               "torcheval criteria='exact_match'. Per label: 1 - sklearn hamming_loss, torchmetrics "
+               "MultilabelAccuracy, Keras BinaryAccuracy, torcheval criteria='hamming'.")
+        return detail, fix
+
+
+class MultilabelSingleClassLabel(Detector):
+    affects = frozenset({"sklearn", "torchmetrics", "keras", "evaluate"})
+    key = "multilabel_single_class_label"
+    title = "Labels with only one class in y_true"
+
+    def _cols(self, case) -> list[int]:
+        s = case.y_true.sum(axis=0)
+        return [int(i) for i in np.where((s == 0) | (s == len(case.y_true)))[0]]
+
+    def relevant(self, case, metric):
+        cols = self._cols(case) if case.task == "multilabel" else []
+        return metric == "auroc" and 0 < len(cols) < case.num_classes - 1
+
+    def transform(self, y_true, y_pred, case):
+        keep = [i for i in range(case.num_classes) if i not in self._cols(case)]
+        return y_true[:, keep], y_pred[:, keep]
+
+    def options(self, case, metric):
+        return {"num_classes": case.num_classes - len(self._cols(case))}
+
+    def explain(self, case, metric, backends):
+        cols = self._cols(case)
+        detail = (f"Label column(s) {cols} contain only negatives (or only positives) in y_true, so their "
+                  "AUROC is undefined. sklearn returns NaN for them, which makes the average NaN; "
+                  "torchmetrics" + (" and Keras count" if "keras" in backends else " counts")
+                  + " them as 0, which pulls the average down.")
+        fix = ("Average only the labels that have both positives and negatives (score the others "
+               "separately, or not at all), or evaluate on a split where every label occurs.")
+        return detail, fix
+
+
+class SegIgnoreIndex(Detector):
+    key = "seg_ignore_index"
+    title = "Ignored pixels handled differently"
+
+    def _per_backend(self, case):
+        return {b: case.settings.value(b, "ignore_index") for b in case.backends}
+
+    def relevant(self, case, metric):
+        return case.task == "segmentation" and len(set(self._per_backend(case).values())) > 1
+
+    def options(self, case, metric):
+        common = case.settings.common.get("ignore_index")
+        if common is None:
+            common = next(v for v in self._per_backend(case).values() if v is not None)
+        return {"ignore_index": common}
+
+    def explain(self, case, metric, backends):
+        per = "; ".join(f"{b}: {v if v is not None else 'none'}" for b, v in self._per_backend(case).items())
+        detail = ("Some libraries leave out the pixels labelled with the ignore index and others score them "
+                  f"as a class, or fail on them (ignore_index: {per}).")
+        fix = ("Use the same ignore label everywhere: keras.metrics.MeanIoU(ignore_class=...), evaluate "
+               "mean_iou(ignore_index=...), MONAI DiceMetric(ignore_index=...); for sklearn and "
+               "torchmetrics, drop or mask those pixels first.")
+        return detail, fix
+
+
 # Order matters: transforms are applied in this order when combined.
 DETECTORS: list[Detector] = [
     PositiveLabel(),
+    MultilabelSingleClassLabel(),
     RowNormalisation(),
     Softmax(),
+    ProbabilityLogits(),
+    LogLossClipping(),
+    EceBinEdges(),
+    EceBins(),
     SigmoidSaturation(),
     KerasLogits(),
     BinaryLogits(),
@@ -730,6 +1073,7 @@ DETECTORS: list[Detector] = [
     KerasThresholdBins(),
     BinaryAverage(),
     AbsentClasses(),
+    SegIgnoreIndex(),
     SegBackground(),
     MonaiIgnoreEmpty(),
     SegAggregation(),
@@ -740,6 +1084,9 @@ DETECTORS: list[Detector] = [
     Float32Precision(),
     ZeroDivisionMismatch(),
     TopKTies(),
+    MccDegenerate(),
+    BalancedAccuracyAbsent(),
+    MultilabelAccuracyKind(),
     SklearnMultiClass(),
     Averaging(),
 ]
@@ -757,6 +1104,9 @@ def notes_for(case: Case, metric: str) -> list[str]:
         return notes(case, metric)
     notes = []
     if case.task == "segmentation":
+        if 255 in case.y_true and not case.settings.values("ignore_index"):
+            notes.append("y_true contains label 255, which usually marks pixels to ignore ('void'); "
+                         "pass ignore_index=255 if that is what it means here.")
         if "torchmetrics" in case.backends:
             from .segmentation import _torchmetrics, torchmetrics_default_format
 
@@ -773,8 +1123,20 @@ def notes_for(case: Case, metric: str) -> list[str]:
         if metric == "r2" and case.n_samples < 2:
             notes.append("R2 needs at least 2 samples.")
         return notes
+    if case.task == "multilabel":
+        rows = case.y_true.sum(axis=1)
+        if np.all(rows == 1):
+            notes.append("Every row of y_true has exactly one 1, so it looks one-hot encoded. If each "
+                         "sample has exactly one class, pass y_true.argmax(axis=1) to compare multiclass "
+                         "metrics instead.")
+        empty = [int(i) for i in np.where(case.y_true.sum(axis=0) == 0)[0]]
+        if empty:
+            notes.append(f"Label column(s) {empty} have no positives in y_true; macro averages depend on "
+                         "how each library scores them.")
+    if metric in PROBABILITY_METRICS and case.pred_kind == "labels":
+        notes.append(f"y_pred are hard labels; {metric} is meant for predicted probabilities.")
     if metric in LABEL_METRICS and case.pred_kind != "labels" and not case.settings.values("top_k"):
-        if case.task == "binary":
+        if case.task in ("binary", "multilabel"):
             t = case.settings.value("sklearn", "threshold", 0.5)
             notes.append(f"sklearn has no threshold argument: metric-diff used `y_pred >= {t}`, "
                          "as most users do.")

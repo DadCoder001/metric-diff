@@ -6,7 +6,7 @@
 
 **Your F1 score is 0.75 in torchmetrics, 0.70 in torcheval, a vector in Keras and an error in sklearn. Which one is right, and why?**
 
-`metric-diff` computes the same metric with **scikit-learn**, **torchmetrics**, **torcheval**, **Keras 3**, **Hugging Face evaluate** and **MONAI** (segmentation), and for text generation and retrieval with **sacrebleu**, **nltk**, **rouge-score** and **pytrec_eval** (trec_eval). When they disagree, it finds the setting that causes it, **re-runs every library with that setting aligned to confirm**, and tells you how to fix your code.
+`metric-diff` computes the same metric with **scikit-learn**, **torchmetrics**, **torcheval**, **Keras 3**, **Hugging Face evaluate** and **MONAI** (segmentation), for text generation and retrieval with **sacrebleu**, **nltk**, **rouge-score** and **pytrec_eval** (trec_eval), and for calibration error with **uncertainty-calibration**. When they disagree, it finds the setting that causes it, **re-runs every library with that setting aligned to confirm**, and tells you how to fix your code.
 
 It also answers the other classic question: **is the number I logged per batch the number for my dataset?**
 
@@ -50,6 +50,7 @@ pip install "metric-diff[evaluate]"  # + Hugging Face evaluate
 pip install "metric-diff[monai]"   # + MONAI (segmentation)
 pip install "metric-diff[text]"    # + sacrebleu, nltk, rouge-score (BLEU, chrF, ROUGE)
 pip install "metric-diff[ranking]" # + pytrec_eval (trec_eval: NDCG, MAP, MRR, @k)
+pip install "metric-diff[calibration]"  # + uncertainty-calibration (ECE)
 pip install "metric-diff[all]"     # everything
 ```
 
@@ -147,6 +148,48 @@ It reports:
 - a library whose `update()`/`compute()` doesn't match its own one-shot result
 - with `expected_n`: samples counted twice (DistributedSampler padding) or dropped (`drop_last=True`)
 
+### Multilabel classification
+
+Pass `y_true` as one 0/1 column per label, and `y_pred` in the same shape (labels, probabilities or logits):
+
+```python
+compare("accuracy", y_true, y_pred)               # y_true.shape == y_pred.shape == (n_samples, n_labels)
+compare("f1", y_true, y_pred, average="macro")    # also "micro", "weighted", "samples"
+compare("accuracy", y_true, y_pred, exact_match=False)
+```
+
+```text
+metric-diff: accuracy (multilabel, 3 labels, 8 samples, predictions look like probabilities)
+
+  sklearn        0.6250     (1.9.1)
+  torchmetrics   0.8750     (1.9.0)  <-
+  torcheval      0.6250     (0.0.7)
+  keras          0.8750     (3.15.1)  <-
+  evaluate       0.6250     (0.4.6)
+
+MISMATCH: explained by 1 cause (confirmed)
+
+  1. Subset accuracy vs per-label accuracy  [multilabel_accuracy]
+     On multilabel data 'accuracy' means two different things. Subset (exact-match) accuracy
+     counts a sample as correct only if every label is right (sklearn, torcheval, evaluate);
+     per-label accuracy scores every (sample, label) cell separately (torchmetrics, keras). ...
+```
+
+Multilabel covers `accuracy`, `precision`, `recall`, `f1`, `auroc` and `average_precision`. Other causes it confirms: sklearn and evaluate raise without `average`, while torchmetrics uses macro and Keras pools every cell (micro); Keras `F1Score()` without a threshold keeps only the top label of each sample; and a label with no positives makes sklearn's AUROC NaN, while torchmetrics and Keras count it as 0.
+
+### More classification metrics, and probabilities
+
+`mcc`, `cohen_kappa` (with `weights="linear"` or `"quadratic"`), `balanced_accuracy` and `specificity` take labels or scores like F1 does. `brier`, `log_loss` and `ece` (expected calibration error) take probabilities:
+
+```python
+compare("mcc", y_true, y_pred)
+compare("cohen_kappa", y_true, y_pred, weights="quadratic")
+compare("log_loss", y_true, probabilities)
+compare("ece", y_true, probabilities, n_bins=15)
+```
+
+They inherit the existing checks (thresholds, ties on the threshold, labels that aren't {0, 1}, logits) and add their own: torchmetrics returns MCC = 1.0 where sklearn returns 0.0 when everything is one class; torchmetrics' macro accuracy counts classes that are predicted but absent from `y_true` (0.50 vs 0.75 for sklearn's balanced accuracy); sklearn and Keras clip probabilities of exactly 0 or 1 at different points (one confident mistake in ten samples: log loss 4.03 vs 2.02); evaluate's Brier score on labels {1, 2} is 0.48 instead of 0.14 ([evaluate#869](https://github.com/huggingface/evaluate/issues/869)); and for ECE, torchmetrics and uncertainty-calibration put a confidence that falls exactly on a bin edge into different bins (0.275 vs 0.195 when one score is 0.6 = 9/15).
+
 ### Segmentation (Dice, IoU)
 
 Pass integer label maps of shape `(n_images, *spatial)`, e.g. `(N, H, W)` or `(N, D, H, W)`:
@@ -154,7 +197,10 @@ Pass integer label maps of shape `(n_images, *spatial)`, e.g. `(N, H, W)` or `(N
 ```python
 compare("dice", true_masks, pred_masks)                        # each library's defaults
 compare("iou", true_masks, pred_masks, aggregation="per_image", include_background=False)
+compare("iou", true_masks, pred_masks, ignore_index=255)       # leave out 'void' pixels
 ```
+
+`ignore_index` leaves out the pixels whose target is that label, the way each library's users do it: Keras `MeanIoU(ignore_class=)`, evaluate `mean_iou(ignore_index=)`, and masking for sklearn, torchmetrics and MONAI. With it, Keras and evaluate can join comparisons on datasets such as ADE20K or Cityscapes.
 
 On the same 3 images, "mean IoU" is 0.653 in sklearn, Keras and evaluate (all pixels pooled), 0.631 in torchmetrics (per image) and 0.735 in MONAI (per image, and false positives on images without the class are ignored). metric-diff names and confirms both causes.
 
@@ -216,13 +262,13 @@ metric-diff bleu --true refs.txt --true refs2.txt --pred generated.txt --tokeniz
 metric-diff ndcg --true relevance.csv --pred scores.csv --top-k 10
 ```
 
-Settings flags: `--average`, `--threshold`, `--pos-label`, `--num-classes`, `--zero-division`, `--top-k`, `--include-background`, `--aggregation`, `--tokenize`, `--smooth`, `--lowercase`, `--word-order`, `--use-stemmer`, `--empty-queries`, `--adaptive-k`, and `--set LIB.KEY=VALUE` (repeatable) for per-library overrides.
+Settings flags: `--average`, `--threshold`, `--pos-label`, `--num-classes`, `--zero-division`, `--top-k`, `--exact-match`, `--weights`, `--n-bins`, `--include-background`, `--aggregation`, `--ignore-index`, `--tokenize`, `--smooth`, `--lowercase`, `--word-order`, `--use-stemmer`, `--empty-queries`, `--adaptive-k`, and `--set LIB.KEY=VALUE` (repeatable) for per-library overrides. For multilabel data, `--true` and `--pred` hold one column per label.
 
 Exit code: `0` = OK, `1` = mismatch or aggregation problem, `2` = bad input, so it can fail a CI job.
 
 ## Conformance matrix: every library, every known edge case
 
-`compare()` answers *"why do my numbers disagree?"* for your data. The conformance matrix asks the question in advance: it runs a library of known edge cases (45 today, covering classification, regression, segmentation, text generation and ranking, each linked to the upstream issue where there is one) on every installed library, and shows who agrees and who doesn't.
+`compare()` answers *"why do my numbers disagree?"* for your data. The conformance matrix asks the question in advance: it runs a library of known edge cases (69 today, covering binary, multiclass and multilabel classification, probabilities, regression, segmentation, text generation and ranking, each linked to the upstream issue where there is one) on every installed library, and shows who agrees and who doesn't.
 
 ```bash
 metric-diff matrix                                   # table in the terminal
@@ -317,6 +363,17 @@ Without GitHub Actions: `metric-diff matrix --save metric-baseline.json` once, t
 | sklearn multiclass AUROC without `multi_class` | raises unless `multi_class="ovr"` |
 | Different `zero_division` | what 0/0 becomes; torcheval and Keras always use 0 |
 | Tied scores at the top-k cut-off | torchmetrics keeps exactly k classes, and which tied one depends on the platform (0.33 on Windows/macOS, 0.67 on Linux for the same data); sklearn, torcheval and Keras count any tied class as a hit |
+| **Multilabel:** subset vs per-label accuracy | sklearn, torcheval and evaluate: every label right (0.625); torchmetrics and Keras: each label separately (0.875) |
+| **Multilabel:** default averaging | sklearn and evaluate raise, torchmetrics uses macro, Keras pools every cell (micro) |
+| **Multilabel:** Keras `F1Score()` without `threshold` | keeps only the top label of each sample: macro F1 0.694 instead of 0.869 |
+| **Multilabel:** a label with no positives | AUROC is NaN in sklearn (so the average is NaN); torchmetrics and Keras count it as 0 |
+| MCC when everything is one class | sklearn and evaluate 0.0, torchmetrics 1.0 |
+| Balanced accuracy with classes only in the predictions | sklearn and torcheval average the true classes (0.75); torchmetrics' macro accuracy also counts the extra class (0.50) |
+| **Log loss:** probabilities of exactly 0 or 1 | sklearn clips at 2.2e-16, Keras at 1e-7: 4.03 vs 2.02 with one confident mistake in ten |
+| **Log loss:** logits | sklearn raises; Keras treats them as probabilities unless `from_logits=True` |
+| **Brier score:** labels {1, 2} | evaluate 0.48 vs sklearn 0.14 (evaluate#869) |
+| **ECE:** confidences exactly on a bin edge | torchmetrics bins are `[a, b)`, uncertainty-calibration's `(a, b]`: 0.275 vs 0.195 |
+| **ECE:** logits, or a different `n_bins` | torchmetrics applies sigmoid / softmax, uncertainty-calibration uses the raw values (ECE above 1) |
 | Per-batch averaging, padding, dropped samples | see `compare_batched` above |
 | **Regression:** Keras MAPE is a percentage | 28.0 in Keras vs 0.28 in sklearn and torchmetrics |
 | **Regression:** MAPE with zero targets | each library divides by a different tiny epsilon: 7.5e14 vs 142,450 vs 1.7e8 |
@@ -324,6 +381,7 @@ Without GitHub Actions: `metric-diff matrix --save metric-baseline.json` once, t
 | **Segmentation:** per-image vs whole-dataset averaging | torchmetrics and MONAI average per image; sklearn, Keras and evaluate pool all pixels |
 | **Segmentation:** MONAI `ignore_empty=True` | false positives on images where the class is absent are ignored, so the score looks better |
 | **Segmentation:** background counted or not | `include_background` differs between your calls |
+| **Segmentation:** ignored pixels | `ignore_index` differs between your calls; label 255 without `ignore_index` gets a note |
 | **Segmentation:** torchmetrics `input_format` | label maps without `input_format="index"` silently give a wrong number (shown as a note) |
 | **evaluate** `r_squared` rounds to 3 decimals | 0.959 vs 0.9595 |
 | **Regression:** float32 rounding on large values | R2 of 1.0000001 instead of 0.989 when values are about 1e6 (torchmetrics#3077) |
@@ -335,6 +393,7 @@ Without GitHub Actions: `metric-diff matrix --save metric-baseline.json` once, t
 | **Text:** chrF vs chrF++ | torchmetrics `CHRFScore` defaults to chrF++ (`n_word_order=2`) |
 | **Text:** chrF averaging | sacrebleu averages precision/recall over n-gram orders, torchmetrics averages F-scores (`eps_smoothing`) |
 | **Text:** ROUGE-Lsum sentence splitting | torchmetrics splits sentences with nltk (0.87); rouge-score and evaluate only on newlines (0.43) |
+| **Text:** evaluate ROUGE bootstrap | `use_aggregator=True` reports a resampled estimate, not the mean, and can change between runs |
 | **Text:** stemming, lowercasing per library | your settings differ between calls |
 | **Text:** non-Latin text in ROUGE | every library drops the characters by default and scores 0 (shown as a note) |
 | **Ranking:** tied scores | sklearn averages over tie orders, torchmetrics keeps its sort order, trec_eval sorts ties by document id |
@@ -345,7 +404,9 @@ Without GitHub Actions: `metric-diff matrix --save metric-baseline.json` once, t
 
 Metrics:
 
-- **Classification** (binary and multiclass): `accuracy`, `precision`, `recall`, `f1`, `auroc`, `average_precision`
+- **Classification** (binary and multiclass): `accuracy`, `precision`, `recall`, `f1`, `auroc`, `average_precision`, `mcc`, `cohen_kappa`, `balanced_accuracy`, `specificity` (torcheval and Keras have none of the last four, except torcheval's macro accuracy for balanced accuracy; multiclass specificity is torchmetrics only)
+- **Multilabel**: `accuracy`, `precision`, `recall`, `f1`, `auroc`, `average_precision` (torcheval has accuracy and AP only)
+- **Probabilities**: `brier` (sklearn, evaluate; multiclass sklearn only), `log_loss` (sklearn, Keras), `ece` (torchmetrics, uncertainty-calibration; top-label for multiclass)
 - **Segmentation** (label maps, 2-D or 3-D): `dice`, `iou` (Keras and evaluate have IoU only; torcheval has none)
 - **Regression** (single or multi-output): `r2`, `mae`, `mse`, `rmse`, `mape` (torcheval only has `r2` and `mse`; evaluate is single-output only)
 - **Text generation**: `bleu`, `chrf` (sacrebleu, nltk for BLEU, torchmetrics, evaluate), `rouge1`, `rouge2`, `rougeL`, `rougeLsum` (rouge-score, torchmetrics, evaluate)
@@ -375,32 +436,41 @@ And on pretrained Hugging Face models ([benchmarks/RESULTS_HF.md](https://github
 - **torchmetrics' own two IoU APIs disagree:** the `MeanIoU` class gives 0.304 and the `mean_iou` function 0.335 on the same masks, because the class pools all (image, class) pairs while the function averages per image. Found by the batch check; not caused by batching. Reported as [torchmetrics#3660](https://github.com/Lightning-AI/torchmetrics/issues/3660).
 - Running on real data also made metric-diff faster: segmentation now processes images in chunks (one-hot masks over 150 classes would need gigabytes) and uses MONAI's label-map Dice path (3x faster, identical values).
 
+The newer metrics run on real outputs too ([benchmarks/RESULTS_NEW.md](https://github.com/DadCoder001/metric-diff/blob/main/benchmarks/RESULTS_NEW.md), no new downloads; [benchmarks/RESULTS_TEXT_RANKING.md](https://github.com/DadCoder001/metric-diff/blob/main/benchmarks/RESULTS_TEXT_RANKING.md), about 395 MB of public models and data). Of the 104 comparisons, 100 involve at least two libraries, and every one of those either agrees or is explained and confirmed (the other 4, multiclass specificity and Brier score, have a single library):
+
+- **Multilabel** (digit images with three derived labels, real classifier): accuracy **0.785** (subset: sklearn, torcheval, evaluate) vs **0.919** (per label: torchmetrics, Keras); Keras `F1Score()` without a threshold **0.722 instead of 0.915**.
+- **Calibration** (DistilBERT on SST-2, breast_cancer, digits, wine): torchmetrics and uncertainty-calibration agree on probabilities; on logits uncertainty-calibration reports an ECE of **7.08**; **averaging ECE over batches of 32 gives 0.095 instead of 0.080**.
+- **Log loss** on hard labels: **1.48** in sklearn vs **0.66** in Keras (different clipping). MCC, kappa, balanced accuracy, specificity and the Brier score agree on all four datasets.
+- **ADE20K with `ignore_index=255`:** Keras and evaluate can now be compared, and all libraries agree (IoU 0.209 pooled, 0.335 per image). Forgetting `ignore_index` silently lowers IoU to 0.206 in every library; only metric-diff's note points it out.
+- **Translation** (opus-mt on 300 WMT14 de-en sentences): BLEU **31.65** (sacrebleu) vs **0.275** in torchmetrics and nltk (whitespace tokenisation) and **0.317** in evaluate.
+- **Summarisation** (16 systems from SummEval, 11 references each): ROUGE-Lsum **0.47** in torchmetrics vs **0.37** in rouge-score and evaluate. And **evaluate's ROUGE is a bootstrap estimate**, not the mean: `use_aggregator=True` resamples the scores with numpy's unseeded global random generator, so it is slightly off and can change between runs (found on this data; now a detector).
+- **Retrieval** (BEIR SciFact, MiniLM and BM25): sklearn, torchmetrics, torcheval and trec_eval agree on NDCG, MAP, MRR, precision, recall and hit rate; only MAP@10 differs, by the known denominator choice (0.599 vs 0.596).
+
 ## Which number is right?
 
 Usually none is "wrong": the libraries answer slightly different questions. Pick the convention your field reports and state it:
 
-- **Classification and regression:** scikit-learn is the de facto reference; metric-diff uses it as the baseline.
+- **Classification and regression:** scikit-learn is the de facto reference; metric-diff uses it as the baseline. For multilabel data, say whether accuracy is subset or per label, and which average you used.
 - **Text generation:** report BLEU and chrF from sacrebleu with its signature (tokenizer, smoothing, version), as recommended by [Post 2018](https://aclanthology.org/W18-6319/), and say whether ROUGE used stemming and one sentence per line.
 - **Ranking:** trec_eval (pytrec_eval) is the reference behind TREC, MS MARCO and BEIR results; break score ties yourself and state how queries without relevant documents are handled.
 - **Segmentation:** follow [Metrics Reloaded](https://doi.org/10.1038/s41592-023-02151-z) (Maier-Hein et al., *Nature Methods* 2024), the consortium recommendations for choosing and aggregating image-analysis metrics, and report whether Dice/IoU is per image or pooled and whether background is included.
 
 ## Limitations
 
-- Settings supported: `average` (micro / macro / weighted), `threshold`, `pos_label`, `num_classes`, `zero_division`, `top_k` (accuracy). Not yet: `ignore_index` (masking the samples gives the same result in every library), sample weights, per-class output (`average=None`).
-- Segmentation has no `ignore_index` yet. The usual workaround (ignored pixels set to class 0 in both masks, with `include_background=False`) is exact for sklearn, torchmetrics and MONAI, but Keras and evaluate can't leave class 0 out, so they are skipped in that setup.
-- No multilabel, sample weights or per-class output yet. Regression has no settings yet (e.g. `multioutput`).
+- Classification settings: `average` (micro / macro / weighted, and samples for multilabel), `threshold`, `pos_label`, `num_classes`, `zero_division`, `top_k` (accuracy), `exact_match` (multilabel accuracy), `weights` (kappa). Not yet: classification `ignore_index` (masking the samples gives the same result in every library), sample weights, per-class output (`average=None`).
+- Multilabel covers accuracy, precision, recall, F1, AUROC and AP; MCC, kappa, balanced accuracy, specificity, Brier and log loss are binary and multiclass only. Regression has no settings yet (e.g. `multioutput`).
+- ECE: equal-width bins and the L1 (expected) error only, as both libraries define it by default; netcal isn't compared (it pulls in pyro, gpytorch and tensorboard).
 - Text: BLEU, chrF and ROUGE only (no METEOR, BERTScore, WER yet); nltk is compared on BLEU only (its chrF uses other definitions). `compare_batched` doesn't cover text or ranking metrics.
 - Ranking: linear-gain NDCG only (as in sklearn, torchmetrics and trec_eval); `ranx` isn't compared yet (it pulls in a large dependency tree).
-- Explanations describe the library versions tested (sklearn 1.9, torchmetrics 1.9, torcheval 0.0.7, Keras 3.15, evaluate 0.4.6, MONAI 1.6). Tests check the key defaults so they fail loudly when a library changes.
+- Explanations describe the library versions tested (sklearn 1.9, torchmetrics 1.9, torcheval 0.0.7, Keras 3.15, evaluate 0.4.6, MONAI 1.6, sacrebleu 2.6, nltk 3.10, rouge-score 0.1.2, pytrec_eval 0.5, uncertainty-calibration 0.1.4). Tests check the key defaults so they fail loudly when a library changes.
 
 ## Roadmap
 
-- More settings: sample weights, per-class output
-- Multilabel classification; regression settings (`multioutput`, sample weights)
+- More settings: sample weights, per-class output; regression settings (`multioutput`)
 - Detection mAP (pycocotools / COCO conventions)
 - More edge cases in the matrix (send yours as an issue with `--json` output)
 - Lightning and Keras callbacks that check the logged epoch metric
-- WER/CER, calibration (ECE), multilabel
+- WER/CER
 
 ## Contributing
 

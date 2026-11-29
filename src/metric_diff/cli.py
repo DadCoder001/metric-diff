@@ -76,9 +76,9 @@ def parse_settings(items: list[str]) -> dict[str, dict]:
         name, value = name.strip(), value.strip()
         if name == "threshold":
             parsed = float(value)
-        elif name in ("top_k", "word_order") or (name == "zero_division" and value in ("0", "1")):
+        elif name in ("top_k", "word_order", "ignore_index", "n_bins") or (name == "zero_division" and value in ("0", "1")):
             parsed = int(value)
-        elif name == "include_background":
+        elif name in ("include_background", "exact_match"):
             parsed = value.lower() == "true"
         else:
             parsed = value
@@ -100,8 +100,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="file with predictions: labels, binary scores, or one column per class; "
                          "for text metrics generated texts, one per line")
     ap.add_argument("--backends", help="comma-separated subset, e.g. sklearn,torchmetrics,keras")
-    ap.add_argument("--average", choices=["micro", "macro", "weighted"],
-                    help="averaging passed to every library (multiclass)")
+    ap.add_argument("--average", choices=["micro", "macro", "weighted", "samples"],
+                    help="averaging passed to every library (multiclass / multilabel; samples: multilabel only)")
     ap.add_argument("--threshold", type=float, help="decision threshold passed to every library (binary)")
     ap.add_argument("--pos-label", type=int, help="label of the positive class (binary)")
     ap.add_argument("--num-classes", type=int, help="total number of classes, if some never occur")
@@ -122,6 +122,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="ranking: score queries without relevant documents as zero or one, or skip them")
     ap.add_argument("--adaptive-k", action="store_true", default=None,
                     help="precision_at_k: divide by the list length when a query has fewer than k candidates")
+    ap.add_argument("--exact-match", choices=["true", "false"],
+                    help="multilabel accuracy: subset accuracy (true) or per label (false)")
+    ap.add_argument("--weights", choices=["linear", "quadratic"], help="cohen_kappa: weighting")
+    ap.add_argument("--n-bins", type=int, help="ece: number of confidence bins (default 15)")
+    ap.add_argument("--ignore-index", type=int,
+                    help="segmentation: target label whose pixels are left out, e.g. 255")
     ap.add_argument("--set", action="append", default=[], metavar="LIB.KEY=VALUE",
                     help="per-library setting, e.g. --set sklearn.average=weighted "
                          "--set torchmetrics.threshold=0.3 (repeatable)")
@@ -225,7 +231,9 @@ def main(argv: list[str] | None = None) -> int:
                       include_background=None if args.include_background is None
                       else args.include_background == "true",
                       aggregation=args.aggregation, settings=parse_settings(args.set) or None,
-                      backends=backends)
+                      backends=backends, weights=args.weights, ignore_index=args.ignore_index,
+                      n_bins=args.n_bins,
+                      exact_match=None if args.exact_match is None else args.exact_match == "true")
         if is_text:
             flag = {"true": True, "false": False, None: None}
             kwargs.update(tokenize=args.tokenize, smooth=flag[args.smooth], lowercase=args.lowercase,

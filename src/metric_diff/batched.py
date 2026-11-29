@@ -102,6 +102,8 @@ def _cast(case: Case, y_true, y_pred):
     if case.task == "regression":
         squeeze = (lambda a: a[:, 0] if a.ndim == 2 and a.shape[1] == 1 else a)
         return squeeze(y_true).astype(np.float64), squeeze(y_pred).astype(np.float64)
+    if case.task == "multilabel":
+        return y_true.astype(np.int64), y_pred.astype(np.int64 if case.pred_kind == "labels" else np.float64)
     y_true = y_true.reshape(-1).astype(np.int64)
     if y_pred.ndim == 2 and y_pred.shape[1] == 1:
         y_pred = y_pred[:, 0]
@@ -113,6 +115,8 @@ def compare_batched(metric: str, batches, *, average: str | None = None,
                     threshold: float | None = None, pos_label=None, num_classes: int | None = None,
                     zero_division=None, top_k: int | None = None,
                     include_background: bool | None = None, aggregation: str | None = None,
+                    exact_match: bool | None = None, weights: str | None = None,
+                    ignore_index: int | None = None, n_bins: int | None = None,
                     settings: dict[str, dict] | None = None, backends: list[str] | None = None,
                     expected_n: int | None = None, rtol: float = 1e-4,
                     atol: float = 1e-6) -> BatchReport:
@@ -135,6 +139,7 @@ def compare_batched(metric: str, batches, *, average: str | None = None,
                       average=average, threshold=threshold, pos_label=pos_label,
                       num_classes=num_classes, zero_division=zero_division, top_k=top_k,
                       include_background=include_background, aggregation=aggregation,
+                      exact_match=exact_match, weights=weights, ignore_index=ignore_index, n_bins=n_bins,
                       settings=settings,
                       backends=[b.name for b in bks], rtol=rtol, atol=atol)
     case = dataset.case
@@ -144,11 +149,13 @@ def compare_batched(metric: str, batches, *, average: str | None = None,
     parts = [_cast(case, yt, yp) for yt, yp in raw]
     sizes = [len(p[0]) for p in parts]
 
-    # Reference library: sklearn if present. If its defaults raise (e.g. multiclass F1
-    # without `average`), use settings that work; batching is a separate question.
-    ref = next((b for b in bks if b.name == "sklearn"), bks[0])
+    # Reference library: sklearn if present and it has this metric (it has no ECE, for example),
+    # otherwise the first library that does. If its defaults raise (e.g. multiclass F1 without
+    # `average`), use settings that work; batching is a separate question.
+    able = [b for b in bks if not dataset.results[b.name].skipped] or bks
+    ref = next((b for b in able if b.name == "sklearn"), able[0])
     ref_opts = backend_opts(case, ref.name)
-    if not dataset.results[ref.name].ok and case.task == "multiclass":
+    if not dataset.results[ref.name].ok and case.task in ("multiclass", "multilabel"):
         ref_opts = backend_opts(case, ref.name, Averaging().options(case, metric))
     yt_all, yp_all = _final_inputs(metric, case, case.y_true, case.y_pred)
     value, err = _backends.safe_compute(ref, metric, case.task, yt_all, yp_all, case.num_classes, ref_opts)

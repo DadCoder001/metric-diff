@@ -27,6 +27,8 @@ This guide is organised by **what you're seeing**. Find your scenario, run the s
   13. [My BLEU / ROUGE doesn't match the paper (or another library)](#13-my-bleu--rouge-doesnt-match-the-paper-or-another-library)
   14. [My retrieval metrics (NDCG, MAP, MRR) don't match trec_eval or a leaderboard](#14-my-retrieval-metrics-ndcg-map-mrr-dont-match-trec_eval-or-a-leaderboard)
   15. [I want my test suite to fail when a metric changes meaning](#15-i-want-my-test-suite-to-fail-when-a-metric-changes-meaning)
+  16. [My multilabel accuracy or F1 differs between libraries](#16-my-multilabel-accuracy-or-f1-differs-between-libraries)
+  17. [My MCC, kappa, balanced accuracy, log loss or ECE differs](#17-my-mcc-kappa-balanced-accuracy-log-loss-or-ece-differs)
 - [Quick reference](#quick-reference)
 - [FAQ](#faq)
 
@@ -260,6 +262,22 @@ The three conventions behind almost every difference:
 
 Set them explicitly and report them: `compare("iou", t, p, aggregation="per_image", include_background=False)`. The [Metrics Reloaded](https://doi.org/10.1038/s41592-023-02151-z) recommendations (Nature Methods 2024) are the reference for choosing.
 
+Datasets with "void" pixels (255 in Cityscapes and Pascal VOC, or a reduced background label in ADE20K) need `ignore_index`, so those pixels count for no class:
+
+```python
+import numpy as np
+from metric_diff import compare
+
+t = np.zeros((3, 4, 4), int); p = np.zeros((3, 4, 4), int)
+t[0, :2, :2] = 1; p[0, :2, :3] = 1; t[0, 2:, 2:] = 2; p[0, 3:, 2:] = 2
+t[1, :2, :] = 1; p[1, :2, :] = 1
+t[2, 1:3, 1:3] = 1; p[2, 1:3, 1:2] = 1
+t[0, 3, :2] = 255                                          # void pixels
+print(compare("iou", t, p, ignore_index=255, aggregation="dataset"))
+```
+
+Keras (`MeanIoU(ignore_class=)`) and evaluate (`mean_iou(ignore_index=)`) do this natively; for sklearn, torchmetrics and MONAI metric-diff masks the pixels, as their users do. If `y_true` contains 255 and you didn't pass `ignore_index`, the report says so.
+
 metric-diff also warns when torchmetrics would silently misread label maps passed without `input_format="index"`.
 
 ### 8. My MAPE or R2 looks absurd
@@ -384,6 +402,7 @@ Typical causes it confirms:
 - **Corpus vs sentence average** `[text_aggregation]`: the mean of sentence BLEU is not corpus BLEU.
 - **chrF vs chrF++** `[chrf_word_order]`: torchmetrics `CHRFScore` is chrF++ by default.
 - **ROUGE-Lsum** `[rougelsum_sentences]`: torchmetrics splits sentences itself; rouge-score and evaluate need one sentence per line.
+- **evaluate's ROUGE is a bootstrap estimate** `[evaluate_rouge_bootstrap]`: by default (`use_aggregator=True`) it resamples the per-text scores and reports the middle of the confidence interval, so it is slightly off the mean and can change between runs. Use `use_aggregator=False` and average.
 
 Reproduce your own call: `compare("bleu", refs, hyps, tokenize="13a", smooth=False)`, or per library with `settings={"sacrebleu": {"tokenize": "intl"}}`. To compare with a paper, use sacrebleu and report its signature (tokenizer, smoothing, version). For Chinese, Japanese or Thai, BLEU needs `tokenize="zh"` or `"char"`, and ROUGE drops non-Latin characters unless you pass your own tokenizer: metric-diff adds a note when it sees such text.
 
@@ -441,6 +460,62 @@ assert_batches_consistent("accuracy", [(y[:4], scores[:4]), (y[4:], scores[4:])]
 - `min_libraries=2` (default) fails when fewer than two libraries could compute the metric, so a test can't pass just because a library isn't installed in CI. Use `min_libraries=1` with `expected=` to check one library against a known value.
 - The assertions raise `MetricMismatch`, an `AssertionError` whose `.report` holds the full report.
 
+### 16. My multilabel accuracy or F1 differs between libraries
+
+**You see:** on multi-label data (each sample can have several labels), "accuracy" is 0.63 in one library and 0.88 in another. Pass `y_true` as one 0/1 column per label and `y_pred` in the same shape:
+
+```python
+import numpy as np
+from metric_diff import compare
+
+y = np.array([[1, 0, 1], [0, 1, 0], [1, 1, 0], [0, 0, 1], [1, 0, 0], [0, 1, 1], [1, 1, 1], [0, 0, 0]])
+p = np.array([[0.9, 0.2, 0.6], [0.3, 0.7, 0.4], [0.8, 0.4, 0.1], [0.2, 0.1, 0.7],
+              [0.6, 0.55, 0.3], [0.1, 0.8, 0.45], [0.7, 0.6, 0.8], [0.3, 0.2, 0.1]])
+
+print(compare("accuracy", y, p))
+print(compare("f1", y, p, average="macro"))
+```
+
+Typical causes:
+
+- **Subset vs per-label accuracy** `[multilabel_accuracy]`: sklearn's `accuracy_score`, evaluate and torcheval count a sample as correct only when *every* label is right (0.625 here); torchmetrics' `MultilabelAccuracy` and Keras' `BinaryAccuracy` score each (sample, label) cell (0.875). Choose with `exact_match=True` or `False`.
+- **Default averaging** `[average]`: sklearn and evaluate raise without `average`; torchmetrics uses macro; Keras `Precision`/`Recall` pool every cell (micro) and `AUC()` flattens all labels. `average="samples"` (mean over samples) exists in sklearn and evaluate only.
+- **Keras `F1Score()` without a threshold** `[keras_f1_threshold]`: it keeps only the top label of each sample. Pass `threshold=0.5`.
+- **A label with no positives** `[multilabel_single_class_label]`: its AUROC is undefined; sklearn returns NaN (so the macro average is NaN), torchmetrics and Keras count it as 0.
+- **Logits and scores on the threshold** `[logits]`, `[threshold_tie]`: as for binary data, per label.
+
+If every row of `y_true` has exactly one 1, the data is really multiclass in one-hot form: metric-diff notes it, and `y.argmax(axis=1)` gives the class labels.
+
+### 17. My MCC, kappa, balanced accuracy, log loss or ECE differs
+
+`mcc`, `cohen_kappa` (`weights="linear"` or `"quadratic"` for ordinal labels), `balanced_accuracy` and `specificity` work like F1: labels or scores, binary or multiclass. `brier`, `log_loss` and `ece` (expected calibration error, `n_bins=15` by default) take probabilities.
+
+```python
+import numpy as np
+from metric_diff import compare
+
+y = np.array([0, 1, 1, 0, 1, 0, 1, 1, 0, 0])
+probs = np.array([1.0, 0.8, 0.4, 0.3, 0.9, 0.6, 0.7, 0.55, 0.2, 0.45])   # the first one is confidently wrong
+
+print(compare("mcc", y, probs))
+print(compare("log_loss", y, probs))
+print(compare("balanced_accuracy", [0, 0, 1, 1, 0, 1], [0, 2, 1, 1, 0, 1]))
+print(compare("ece", y, [0.3, 0.5, 0.6, 0.5, 0.7, 0.4, 0.5, 0.9, 0.2, 0.55]))   # 0.6 = 9/15 is a bin edge
+```
+
+Typical causes:
+
+- **Probabilities of exactly 0 or 1** `[log_loss_clipping]`: log(0) is infinite, so sklearn clips at about 2.2e-16 and Keras at 1e-7; one confident mistake costs 36 in sklearn and 16 in Keras. Hard labels passed as predictions are all 0 or 1.
+- **Logits** `[probability_logits]`, `[softmax]`: sklearn's `log_loss` raises; Keras treats them as probabilities unless `from_logits=True`.
+- **Predicted classes missing from `y_true`** `[balanced_accuracy_absent]`: sklearn and torcheval average the recall of the true classes; torchmetrics' macro accuracy also counts the extra class with recall 0.
+- **Everything is one class** `[mcc_single_class]`: MCC is 0/0; sklearn returns 0.0, torchmetrics 1.0.
+- **Labels {1, 2} in a Brier score** `[pos_label]`: evaluate's `brier_score` picks the wrong positive class ([evaluate#869](https://github.com/huggingface/evaluate/issues/869)).
+- **Confidences on an ECE bin edge** `[ece_bin_edges]`: torchmetrics' bins are `[a, b)`, uncertainty-calibration's `(a, b]`, so a score of exactly 0.6 with 15 bins lands in different bins (0.275 vs 0.195 here). Rounded probabilities hit edges often.
+- **ECE on logits** `[probability_logits]`, `[softmax]`: torchmetrics applies sigmoid or softmax; uncertainty-calibration uses the raw values and can report an ECE above 1.
+- Thresholds and ties on the threshold apply as for F1.
+
+Keras and torcheval have no MCC, kappa or specificity, and torchmetrics has no Brier score or log loss; those libraries show as skipped. Multiclass specificity is torchmetrics only.
+
 ---
 
 ## Quick reference
@@ -449,25 +524,31 @@ assert_batches_consistent("accuracy", [(y[:4], scores[:4]), (y[4:], scores[4:])]
 
 | Task | Metrics | Input |
 |---|---|---|
-| Classification (binary, multiclass) | `accuracy`, `precision`, `recall`, `f1`, `auroc`, `average_precision` | `y_true`: 1-D integer labels. `y_pred`: labels, binary scores (probabilities or logits), or `(n, n_classes)` scores |
+| Classification (binary, multiclass) | `accuracy`, `precision`, `recall`, `f1`, `auroc`, `average_precision`, `mcc`, `cohen_kappa`, `balanced_accuracy`, `specificity` | `y_true`: 1-D integer labels. `y_pred`: labels, binary scores (probabilities or logits), or `(n, n_classes)` scores |
+| Multilabel | `accuracy`, `precision`, `recall`, `f1`, `auroc`, `average_precision` | `y_true`: `(n, n_labels)` of 0/1. `y_pred`: the same shape, labels or scores |
+| Probabilities | `brier`, `log_loss`, `ece` | as classification, with probabilities as `y_pred` |
 | Regression | `r2`, `mae`, `mse`, `rmse`, `mape` | `y_true`, `y_pred`: same shape, 1-D or `(n, n_outputs)` |
 | Segmentation | `dice`, `iou` | integer label maps `(n_images, *spatial)` |
 | Text generation | `bleu`, `chrf`, `rouge1`, `rouge2`, `rougeL`, `rougeLsum` | `y_true`: a reference string (or list of references) per sample. `y_pred`: one generated string per sample |
 | Ranking / retrieval | `ndcg`, `map`, `mrr`, `precision_at_k`, `recall_at_k`, `hit_rate` | one row per query: `y_true` relevance (0 = not relevant), `y_pred` scores; rows may differ in length |
 
-Aliases work too: `roc_auc`, `f1_score`, `r2_score`, `mean_squared_error`, `jaccard`, `mean_iou`, `sacrebleu`, `rouge_l`, `ndcg@k`, `p@k`, `recall@k`, …
+Aliases work too: `roc_auc`, `f1_score`, `matthews_corrcoef`, `kappa`, `brier_score_loss`, `cross_entropy`, `r2_score`, `mean_squared_error`, `jaccard`, `mean_iou`, `sacrebleu`, `rouge_l`, `ndcg@k`, `p@k`, `recall@k`, …
 
 ### Settings
 
 | Setting | Values | Applies to |
 |---|---|---|
-| `average` | `"micro"`, `"macro"`, `"weighted"` | multiclass classification |
+| `average` | `"micro"`, `"macro"`, `"weighted"`; `"samples"` | multiclass and multilabel classification; samples: multilabel only |
+| `exact_match` | `True` / `False` | multilabel accuracy: subset (every label right) or per label |
+| `weights` | `"linear"`, `"quadratic"` | Cohen's kappa |
+| `n_bins` | int (default 15) | ECE |
 | `threshold` | 0 < t < 1 | binary label metrics |
 | `pos_label` | a label | binary data with labels other than {0, 1} |
 | `num_classes` | int | classes that never occur in the data |
 | `zero_division` | `0`, `1`, `"nan"` | precision / recall / F1 when 0/0 |
 | `top_k` | int | multiclass accuracy; ranking cut-off k |
 | `include_background` | `True` / `False` | segmentation |
+| `ignore_index` | a label, e.g. `255` | segmentation: pixels with this target label are left out |
 | `aggregation` | `"dataset"`, `"per_image"` / `"corpus"`, `"sentence"` | segmentation / BLEU and chrF |
 | `tokenize` | `"13a"`, `"whitespace"`, `"intl"`, `"char"`, `"zh"` | BLEU |
 | `smooth` | `True` / `False` | BLEU |
@@ -487,7 +568,7 @@ metric-diff <metric> --true FILE --pred FILE --batch-size N [--expected-n N]
 metric-diff matrix [--case TEXT] [--format text|markdown|json] [--output FILE] [--save FILE] [--baseline FILE] [--summary FILE] [--list]
 ```
 
-Files: `.csv`, `.txt` or `.npy` (`.npy` for 2-D/3-D masks). Text metrics: one text per line, `--true` repeated for several references. Ranking metrics: one query per line, values separated by commas or spaces. Settings flags: `--average`, `--threshold`, `--pos-label`, `--num-classes`, `--zero-division`, `--top-k`, `--include-background`, `--aggregation`, `--tokenize`, `--smooth`, `--lowercase`, `--word-order`, `--use-stemmer`, `--empty-queries`, `--adaptive-k`, `--set LIB.KEY=VALUE`.
+Files: `.csv`, `.txt` or `.npy` (`.npy` for 2-D/3-D masks). Text metrics: one text per line, `--true` repeated for several references. Ranking metrics: one query per line, values separated by commas or spaces. Multilabel files have one column per label. Settings flags: `--average`, `--threshold`, `--pos-label`, `--num-classes`, `--zero-division`, `--top-k`, `--exact-match`, `--weights`, `--n-bins`, `--include-background`, `--aggregation`, `--ignore-index`, `--tokenize`, `--smooth`, `--lowercase`, `--word-order`, `--use-stemmer`, `--empty-queries`, `--adaptive-k`, `--set LIB.KEY=VALUE`.
 
 Exit codes: `0` OK, `1` mismatch / aggregation problem / drift, `2` bad input.
 

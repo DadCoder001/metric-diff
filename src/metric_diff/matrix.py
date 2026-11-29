@@ -69,7 +69,8 @@ class MatrixResult:
         out = {"cases": len(self.rows), "agree": 0, "differ": 0}
         for r in self.rows:
             states = {c.status for c in r.cells.values()}
-            out["differ" if ("differs" in states or "error" in states) else "agree"] += 1
+            # r.causes: two libraries that disagree have no majority to mark either one against
+            out["differ" if ("differs" in states or "error" in states or r.causes) else "agree"] += 1
         return out
 
     # ------------------------------------------------------------ rendering
@@ -292,6 +293,8 @@ def _covers(lib: str, metric: str) -> bool:
     from .ranking import SUPPORTS as RANKING
     from .text import SUPPORTS as TEXT
 
+    if metric not in _backends.ONLY_METRICS.get(lib, (metric,)):
+        return False
     table = {"text": TEXT, "ranking": RANKING}.get(task_of(metric))
     return table is None or metric in table.get(lib, ())
 

@@ -2,6 +2,37 @@
 
 All notable changes are listed here. This project follows [semantic versioning](https://semver.org/); while the version starts with 0, minor releases may change behaviour.
 
+## Unreleased
+
+### Multilabel classification
+- `y_true` of shape `(n_samples, n_labels)` with 0/1 entries, and `y_pred` of the same shape (labels, probabilities or logits), for `accuracy`, `precision`, `recall`, `f1`, `auroc` and `average_precision`, across sklearn, torchmetrics, torcheval (accuracy, AP), Keras and evaluate.
+- New settings: `exact_match` (subset vs per-label accuracy) and `average="samples"`.
+- New causes: subset vs per-label accuracy (`multilabel_accuracy`), and labels with only one class in `y_true` (`multilabel_single_class_label`: sklearn's AUROC is NaN, torchmetrics and Keras count 0). Averaging, logits, thresholds, ties on the threshold and Keras `F1Score()` without a threshold now cover multilabel data too. A note flags `y_true` that looks one-hot encoded.
+- `compare_batched` and the CLI (one column per label) accept multilabel data.
+
+### More classification metrics
+- `mcc`, `cohen_kappa` (with `weights="linear"` / `"quadratic"`), `balanced_accuracy` and `specificity`, binary and multiclass.
+- New causes: MCC when every label and prediction is one class (`mcc_single_class`: sklearn 0.0, torchmetrics 1.0), and balanced accuracy with classes that are predicted but absent from `y_true` (`balanced_accuracy_absent`).
+
+### Probability metrics
+- `brier` (sklearn, evaluate) and `log_loss` (sklearn, Keras).
+- New causes: probabilities of exactly 0 or 1 (`log_loss_clipping`: sklearn and Keras clip at different points) and logits passed as probabilities (`probability_logits`). The existing softmax, row-normalisation and `pos_label` checks cover them too, including evaluate's Brier score on labels {1, 2} (huggingface/evaluate#869).
+- `ece` (expected calibration error, binary and top-label multiclass) across torchmetrics and the new **uncertainty-calibration** backend (Kumar et al., NeurIPS 2019); `pip install "metric-diff[calibration]"`, also in `[all]`. Setting `n_bins` (default 15 in both).
+- New ECE causes: confidences exactly on a bin edge (`ece_bin_edges`: torchmetrics bins are `[a, b)`, uncertainty-calibration's `(a, b]`) and different `n_bins` (`ece_n_bins`); logits are covered by the probability-logits and softmax checks.
+
+### Segmentation
+- `ignore_index`: leave out pixels whose target is a given label (e.g. 255), natively in Keras (`ignore_class`) and evaluate, and by masking in sklearn, torchmetrics and MONAI. A new cause (`seg_ignore_index`) explains when it differs between libraries, and a note suggests it when `y_true` contains 255.
+
+### Found on real data
+- New benchmarks: `benchmarks/new_metrics.py` (the metrics above on breast_cancer, digits, wine, SST-2 and ADE20K, no new downloads) and `benchmarks/text_ranking.py` (opus-mt on WMT14, SummEval, BEIR SciFact with MiniLM and BM25). Results in `benchmarks/RESULTS_NEW.md` and `benchmarks/RESULTS_TEXT_RANKING.md`.
+- New cause `evaluate_rouge_bootstrap`: evaluate's ROUGE defaults to a bootstrap estimate (`use_aggregator=True`, numpy's unseeded global random generator), not the mean, so it is slightly off and can change between runs. It made every SummEval comparison "unexplained" before.
+- Fixed: `compare_batched` took sklearn as its reference even for metrics sklearn doesn't have (ECE).
+- Fixed: the "non-Latin characters" note fired on symbols such as € and curly quotes in English text; it now counts only letters from other scripts.
+
+### Other
+- CLI flags `--exact-match`, `--weights`, `--n-bins`, `--ignore-index`; `--average samples`.
+- 24 new conformance-matrix cases (69 in total). Matrix rows where only two libraries disagree now count as differences.
+
 ## 0.1.0a3 (2026-11-28)
 
 ### GitHub Action

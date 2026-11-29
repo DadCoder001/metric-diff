@@ -8,8 +8,8 @@ import numpy as np
 
 SETTING_KEYS = ("average", "threshold", "zero_division", "top_k", "include_background", "aggregation",
                 "tokenize", "smooth", "lowercase", "word_order", "use_stemmer", "empty_queries",
-                "adaptive_k")
-AVERAGES = ("micro", "macro", "weighted")
+                "adaptive_k", "exact_match", "weights", "ignore_index", "n_bins")
+AVERAGES = ("micro", "macro", "weighted", "samples")  # "samples": multilabel only
 
 
 @dataclass(frozen=True)
@@ -76,7 +76,9 @@ def _check_all(kw: dict) -> dict:
               "include_background": _check_bool, "aggregation": _check_aggregation,
               "tokenize": _check_tokenize, "smooth": _check_bool, "lowercase": _check_bool,
               "word_order": _check_word_order, "use_stemmer": _check_bool,
-              "empty_queries": _check_empty_queries, "adaptive_k": _check_bool}
+              "empty_queries": _check_empty_queries, "adaptive_k": _check_bool,
+              "exact_match": _check_bool, "weights": _check_weights, "ignore_index": _check_ignore_index,
+              "n_bins": _check_n_bins}
     out = {}
     for k, v in kw.items():
         if v is None:
@@ -103,6 +105,31 @@ def _check_tokenize(v):
     if v not in TOKENIZERS:
         raise ValueError(f"tokenize must be one of {', '.join(TOKENIZERS)} (got {v!r})")
     return v
+
+
+KAPPA_WEIGHTS = ("linear", "quadratic")
+
+
+def _check_weights(v):
+    if v not in KAPPA_WEIGHTS:
+        raise ValueError(f"weights must be one of {', '.join(KAPPA_WEIGHTS)} (got {v!r})")
+    return v
+
+
+def _check_n_bins(v):
+    if isinstance(v, str) and v.isdigit():
+        v = int(v)
+    if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or v < 1:
+        raise ValueError(f"n_bins must be a positive integer (got {v!r})")
+    return int(v)
+
+
+def _check_ignore_index(v):
+    if isinstance(v, str) and v.lstrip("-").isdigit():
+        v = int(v)
+    if isinstance(v, bool) or not isinstance(v, (int, np.integer)):
+        raise ValueError(f"ignore_index must be an integer label (got {v!r})")
+    return int(v)
 
 
 EMPTY_QUERIES = ("zero", "skip", "one")
@@ -154,7 +181,9 @@ def _check_threshold(t):
         raise ValueError(f"threshold must be between 0 and 1 (got {t})")
     return t
 
-CLASSIFICATION_METRICS = ("accuracy", "precision", "recall", "f1", "auroc", "average_precision")
+CLASSIFICATION_METRICS = ("accuracy", "precision", "recall", "f1", "auroc", "average_precision",
+                          "mcc", "cohen_kappa", "balanced_accuracy", "specificity", "brier", "log_loss",
+                          "ece")
 REGRESSION_METRICS = ("r2", "mae", "mse", "rmse", "mape")
 SEGMENTATION_METRICS = ("dice", "iou")
 TEXT_METRICS = ("bleu", "chrf", "rouge1", "rouge2", "rougeL", "rougeLsum")
@@ -162,11 +191,15 @@ RETRIEVAL_METRICS = ("ndcg", "map", "mrr", "precision_at_k", "recall_at_k", "hit
 RETRIEVAL_KEYS = ("top_k", "empty_queries", "adaptive_k")
 METRICS = (CLASSIFICATION_METRICS + REGRESSION_METRICS + SEGMENTATION_METRICS + TEXT_METRICS
            + RETRIEVAL_METRICS)
-SEGMENTATION_KEYS = ("include_background", "aggregation")
+SEGMENTATION_KEYS = ("include_background", "aggregation", "ignore_index")
 AGGREGATIONS = ("dataset", "per_image", "corpus", "sentence")
 TEXT_KEYS = ("tokenize", "smooth", "lowercase", "word_order", "use_stemmer")
-LABEL_METRICS = ("accuracy", "precision", "recall", "f1")
+LABEL_METRICS = ("accuracy", "precision", "recall", "f1", "mcc", "cohen_kappa", "balanced_accuracy",
+                 "specificity")
+NO_AVERAGE_METRICS = ("mcc", "cohen_kappa", "balanced_accuracy")  # one number by definition
 RANKING_METRICS = ("auroc", "average_precision")
+PROBABILITY_METRICS = ("brier", "log_loss", "ece")  # scored on probabilities, lower is better
+MULTILABEL_METRICS = ("accuracy", "precision", "recall", "f1", "auroc", "average_precision")
 
 _ALIASES = {
     "r2_score": "r2",
@@ -208,6 +241,27 @@ _ALIASES = {
     "hit_rate@k": "hit_rate",
     "hitrate": "hit_rate",
     "success@k": "hit_rate",
+    "matthews_corrcoef": "mcc",
+    "matthews_correlation": "mcc",
+    "matthews": "mcc",
+    "kappa": "cohen_kappa",
+    "cohens_kappa": "cohen_kappa",
+    "cohen_kappa_score": "cohen_kappa",
+    "balanced_accuracy_score": "balanced_accuracy",
+    "bacc": "balanced_accuracy",
+    "true_negative_rate": "specificity",
+    "tnr": "specificity",
+    "selectivity": "specificity",
+    "brier_score": "brier",
+    "brier_score_loss": "brier",
+    "logloss": "log_loss",
+    "cross_entropy": "log_loss",
+    "crossentropy": "log_loss",
+    "binary_crossentropy": "log_loss",
+    "categorical_crossentropy": "log_loss",
+    "nll": "log_loss",
+    "calibration_error": "ece",
+    "expected_calibration_error": "ece",
 }
 
 
@@ -270,7 +324,10 @@ class Case:
             "probs": "probabilities",
             "logits": "logits (values outside [0, 1])",
         }
-        task = self.task if self.task == "binary" else f"multiclass, {self.num_classes} classes"
+        if self.task == "multilabel":
+            task = f"multilabel, {self.num_classes} labels"
+        else:
+            task = self.task if self.task == "binary" else f"multiclass, {self.num_classes} classes"
         return f"{task}, {self.n_samples} samples, predictions look like {kinds[self.pred_kind]}"
 
 
@@ -294,6 +351,13 @@ def prepare(y_true, y_pred, *, pos_label=None, num_classes=None) -> Case:
         if yp.ndim == 2 and yp.shape[1] == 1:
             yp = yp[:, 0]
         yt, yp = apply_pos_label(yt, yp, pos_label)
+    if yt.ndim == 2 and yt.shape[1] > 1:
+        if pos_label is not None:
+            raise ValueError("pos_label is for binary data, but y_true is multilabel (one column per label)")
+        case = _prepare_multilabel(yt, yp)
+        if num_classes is not None and int(num_classes) != case.num_classes:
+            raise ValueError(f"num_classes={num_classes} but y_true has {case.num_classes} label columns")
+        return case
     case = _prepare(yt, yp)
     if num_classes is not None:
         num_classes = int(num_classes)
@@ -310,8 +374,28 @@ def prepare(y_true, y_pred, *, pos_label=None, num_classes=None) -> Case:
     return case
 
 
-def prepare_segmentation(y_true, y_pred, num_classes=None) -> Case:
-    """Label maps: integer arrays of shape (n_images, *spatial), e.g. (N, H, W) or (N, D, H, W)."""
+def _prepare_multilabel(yt: np.ndarray, yp: np.ndarray) -> Case:
+    """Multilabel: y_true is (n_samples, n_labels) of 0/1, y_pred the same shape."""
+    if yp.shape != yt.shape:
+        raise ValueError(f"y_true is multilabel with shape {yt.shape}, so y_pred must have the same shape "
+                         f"(got {yp.shape})")
+    if yt.shape[0] == 0:
+        raise ValueError("inputs are empty")
+    if not (_is_integer_valued(yt) and set(np.unique(yt).tolist()) <= {0, 1}):
+        raise ValueError("multilabel y_true must contain only 0 and 1 (one column per label)")
+    yt = yt.astype(np.int64)
+    if _is_integer_valued(yp) and set(np.unique(yp).tolist()) <= {0, 1}:
+        return Case(yt, yp.astype(np.int64), "multilabel", yt.shape[1], "labels")
+    yp = yp.astype(np.float64)
+    if not np.all(np.isfinite(yp)):
+        raise ValueError("y_pred contains NaN or infinite values")
+    kind = "probs" if (yp.min() >= 0 and yp.max() <= 1) else "logits"
+    return Case(yt, yp, "multilabel", yt.shape[1], kind)
+
+
+def prepare_segmentation(y_true, y_pred, num_classes=None, ignore_index=None) -> Case:
+    """Label maps: integer arrays of shape (n_images, *spatial), e.g. (N, H, W) or (N, D, H, W).
+    Pixels whose target is ``ignore_index`` are left out (they don't count as a class)."""
     yt, yp = to_numpy(y_true), to_numpy(y_pred)
     if yt.shape != yp.shape:
         raise ValueError(f"y_true has shape {yt.shape} but y_pred has shape {yp.shape}; they must match")
@@ -324,9 +408,14 @@ def prepare_segmentation(y_true, y_pred, num_classes=None) -> Case:
         raise ValueError("segmentation inputs must be integer class labels per pixel (argmax your "
                          "probabilities first)")
     yt, yp = yt.astype(np.int64), yp.astype(np.int64)
-    if min(yt.min(), yp.min()) < 0:
+    ignored = ([] if ignore_index is None else
+               [ignore_index] if np.isscalar(ignore_index) else sorted(ignore_index))
+    kept = yt[~np.isin(yt, ignored)] if ignored else yt
+    if kept.size == 0:
+        raise ValueError(f"every target pixel equals ignore_index ({', '.join(map(str, ignored))})")
+    if min(kept.min(), yp.min()) < 0:
         raise ValueError("label maps contain negative labels")
-    inferred = int(max(yt.max(), yp.max())) + 1
+    inferred = int(max(kept.max(), yp.max())) + 1
     n = inferred if num_classes is None else int(num_classes)
     if n < inferred:
         raise ValueError(f"num_classes={n} but the label maps contain label {inferred - 1}")
@@ -360,7 +449,8 @@ def _prepare(yt: np.ndarray, yp: np.ndarray) -> Case:
     if yp.ndim == 2 and yp.shape[1] == 1:
         yp = yp[:, 0]
     if yt.ndim != 1:
-        raise ValueError("y_true must be 1-D class labels (one-hot / multilabel is not supported yet)")
+        raise ValueError("y_true must be 1-D class labels, or 2-D (n_samples, n_labels) of 0/1 for "
+                         "multilabel data")
     if yp.ndim not in (1, 2):
         raise ValueError("y_pred must be 1-D (labels or binary scores) or 2-D (n_samples, n_classes)")
     if yp.shape[0] != yt.shape[0]:

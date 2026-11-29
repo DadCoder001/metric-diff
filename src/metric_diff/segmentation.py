@@ -9,7 +9,12 @@ Two conventions decide most of the differences between libraries:
   image / dataset; a class absent from both is left out. MONAI additionally leaves out a
   class whose *target* is empty even if it was predicted (ignore_empty=True).
 
-``opts`` keys: aggregation, include_background, monai_count_empty_target.
+``opts`` keys: aggregation, include_background, monai_count_empty_target, ignore_index.
+
+ignore_index: pixels whose *target* is this label are left out, the way each library's users
+do it: Keras MeanIoU(ignore_class=), evaluate mean_iou(ignore_index=), and for sklearn,
+torchmetrics and MONAI by masking those pixels (dropped for sklearn, all-zero one-hot vectors
+for torchmetrics and MONAI, which then count for no class).
 """
 
 from __future__ import annotations
@@ -64,6 +69,23 @@ def compute(name: str, metric: str, y_true: np.ndarray, y_pred: np.ndarray, num_
             "keras": _keras, "evaluate": _evaluate}[name](metric, y_true, y_pred, num_classes, opts)
 
 
+def _ignored(y_true, opts):
+    """Boolean mask of the pixels to leave out, or None."""
+    ig = opts.get("ignore_index")
+    return None if ig is None else (y_true == ig)
+
+
+def _masked_one_hot(y, mask, num_classes):
+    """One-hot (N, C, *spatial) with all-zero vectors where mask is True."""
+    import torch
+
+    y = np.where(mask, 0, y) if mask is not None else y
+    oh = np.moveaxis(np.eye(num_classes, dtype=np.float32)[y], -1, 1)
+    if mask is not None:
+        oh = oh * (~mask)[:, None].astype(np.float32)
+    return torch.as_tensor(oh)
+
+
 def _per_image(fn, y_true, y_pred) -> float:
     values = [fn(t, p) for t, p in zip(y_true, y_pred)]
     values = [v for v in values if v == v]
@@ -78,8 +100,13 @@ def _sklearn(metric, y_true, y_pred, num_classes, opts):
     fn = skm.f1_score if metric == "dice" else skm.jaccard_score
     bg = opts.get("include_background", True)
 
+    ig = opts.get("ignore_index")
+
     def one(t, p):
         t, p = t.ravel(), p.ravel()
+        if ig is not None:
+            keep = t != ig
+            t, p = t[keep], p[keep]
         labels = np.union1d(t, p)
         if not bg:
             labels = labels[labels != 0]
@@ -108,20 +135,31 @@ def _torchmetrics(metric, y_true, y_pred, num_classes, opts):
     import torchmetrics.segmentation as SC
 
     bg = opts.get("include_background", True)
+    mask = _ignored(y_true, opts)
+
+    def inputs(sl):
+        if mask is None:
+            return torch.as_tensor(y_pred[sl]), torch.as_tensor(y_true[sl]), "index"
+        m = mask[sl]
+        return (_masked_one_hot(y_pred[sl], m, num_classes).long(),
+                _masked_one_hot(y_true[sl], m, num_classes).long(), "one-hot")
+
     if metric == "dice" and _agg("torchmetrics", opts) == "dataset":
-        obj = SC.DiceScore(num_classes=num_classes, include_background=bg, input_format="index",
+        fmt = "index" if mask is None else "one-hot"
+        obj = SC.DiceScore(num_classes=num_classes, include_background=bg, input_format=fmt,
                            aggregation_level="global")
         for sl in _chunks(len(y_true)):
-            obj.update(torch.as_tensor(y_pred[sl]), torch.as_tensor(y_true[sl]))
+            preds, target, _ = inputs(sl)
+            obj.update(preds, target)
         return float(torch.nanmean(obj.compute().float()))
     per_image = []
     for sl in _chunks(len(y_true)):
-        preds, target = torch.as_tensor(y_pred[sl]), torch.as_tensor(y_true[sl])
+        preds, target, fmt = inputs(sl)
         if metric == "dice":
             v = S.dice_score(preds, target, num_classes=num_classes, include_background=bg,
-                             input_format="index", aggregation_level="samplewise")
+                             input_format=fmt, aggregation_level="samplewise")
         else:
-            v = S.mean_iou(preds, target, num_classes=num_classes, include_background=bg, input_format="index")
+            v = S.mean_iou(preds, target, num_classes=num_classes, include_background=bg, input_format=fmt)
         per_image.append(v.float().reshape(-1))
     return float(torch.nanmean(torch.cat(per_image)))
 
@@ -152,7 +190,12 @@ def _monai_raw(metric, y_true, y_pred, num_classes, opts):
 
     bg = opts.get("include_background", True)
     count_empty = opts.get("monai_count_empty_target", False)
-    if metric == "dice":
+    mask = _ignored(y_true, opts)
+    if mask is not None:
+        cls = M.DiceMetric if metric == "dice" else M.MeanIoU
+        m = cls(include_background=bg, reduction="none", ignore_empty=not count_empty)
+        raw = m(_masked_one_hot(y_pred, mask, num_classes), _masked_one_hot(y_true, mask, num_classes)).float()
+    elif metric == "dice":
         # DiceMetric takes label maps directly with num_classes: same values, ~3x faster than
         # one-hot on many classes (checked on ADE20K, 150 classes).
         m = M.DiceMetric(include_background=bg, reduction="none", ignore_empty=not count_empty,
@@ -165,7 +208,8 @@ def _monai_raw(metric, y_true, y_pred, num_classes, opts):
         # ignore_empty=False scores a class absent from both target and prediction as 1.0;
         # leave those out, like the other libraries do.
         axes = tuple(range(1, y_true.ndim))
-        present = np.stack([((y_true == c) | (y_pred == c)).any(axis=axes)
+        keep = np.ones(y_true.shape, bool) if mask is None else ~mask
+        present = np.stack([(((y_true == c) | (y_pred == c)) & keep).any(axis=axes)
                             for c in range(0 if bg else 1, num_classes)], axis=1)
         raw = torch.where(torch.as_tensor(present), raw, torch.tensor(float("nan")))
     return raw
@@ -186,7 +230,7 @@ def _keras(metric, y_true, y_pred, num_classes, opts):
     import keras
 
     def one(t, p):
-        m = keras.metrics.MeanIoU(num_classes=num_classes)
+        m = keras.metrics.MeanIoU(num_classes=num_classes, ignore_class=opts.get("ignore_index"))
         m.update_state(t.ravel(), p.ravel())
         return float(keras.ops.convert_to_numpy(m.result()))
 
@@ -202,7 +246,9 @@ def _evaluate(metric, y_true, y_pred, num_classes, opts):
 
     def one(t, p):
         t, p = (t, p) if t.ndim == 3 else (t[None], p[None])
-        out = ev.compute(predictions=list(p), references=list(t), num_labels=num_classes, ignore_index=-1)
+        ig = opts.get("ignore_index")
+        out = ev.compute(predictions=list(p), references=list(t), num_labels=num_classes,
+                         ignore_index=-1 if ig is None else ig)
         return float(out["mean_iou"])
 
     if _agg("evaluate", opts) == "dataset":
@@ -224,29 +270,42 @@ def stateful(name: str, metric: str, num_classes: int, opts: dict):
     if name in NATIVE_AGGREGATION and _agg(name, opts) != NATIVE_AGGREGATION[name]:
         return None  # the object can only accumulate the library's own way
     bg = opts.get("include_background", True)
+    ig = opts.get("ignore_index")
     if name == "torchmetrics":
         import torch
         import torchmetrics.segmentation as S
 
-        obj = (S.DiceScore(num_classes=num_classes, include_background=bg, input_format="index")
+        fmt = "index" if ig is None else "one-hot"
+        obj = (S.DiceScore(num_classes=num_classes, include_background=bg, input_format=fmt)
                if metric == "dice" else
-               S.MeanIoU(num_classes=num_classes, include_background=bg, input_format="index"))
-        return _Stateful(lambda t, p: obj.update(torch.as_tensor(p), torch.as_tensor(t)),
-                         lambda: float(torch.nanmean(obj.compute().float())))
+               S.MeanIoU(num_classes=num_classes, include_background=bg, input_format=fmt))
+
+        def update(t, p):
+            if ig is None:
+                obj.update(torch.as_tensor(p), torch.as_tensor(t))
+            else:
+                m = t == ig
+                obj.update(_masked_one_hot(p, m, num_classes).long(), _masked_one_hot(t, m, num_classes).long())
+
+        return _Stateful(update, lambda: float(torch.nanmean(obj.compute().float())))
     if name == "monai":
         import monai.metrics as M
 
         cls = M.DiceMetric if metric == "dice" else M.MeanIoU
         obj = cls(include_background=bg)
-        return _Stateful(lambda t, p: obj(_one_hot(p, num_classes), _one_hot(t, num_classes)),
-                         lambda: float(obj.aggregate()))
+
+        def update(t, p):
+            m = None if ig is None else (t == ig)
+            obj(_masked_one_hot(p, m, num_classes), _masked_one_hot(t, m, num_classes))
+
+        return _Stateful(update, lambda: float(obj.aggregate()))
     if name == "keras":
         from .backends import _ensure_keras_backend
 
         _ensure_keras_backend()
         import keras
 
-        obj = keras.metrics.MeanIoU(num_classes=num_classes)
+        obj = keras.metrics.MeanIoU(num_classes=num_classes, ignore_class=ig)
         return _Stateful(lambda t, p: obj.update_state(t.ravel(), p.ravel()),
                          lambda: float(keras.ops.convert_to_numpy(obj.result())))
     return None

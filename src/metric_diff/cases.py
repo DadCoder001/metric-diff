@@ -162,6 +162,66 @@ def _reg_multi():
     return y, p
 
 
+_YB = [0, 1, 1, 0, 1, 0, 1, 1, 0, 0]
+
+
+def _bin_scores_tie():
+    return _YB, [0.1, 0.8, 0.4, 0.3, 0.9, 0.6, 0.7, 0.55, 0.2, 0.5]
+
+
+def _bin_scores():
+    return _YB, [0.1, 0.8, 0.4, 0.3, 0.9, 0.6, 0.7, 0.55, 0.2, 0.45]
+
+
+def _one_class():
+    return [1] * 8, [1] * 8
+
+
+def _pred_only_class():
+    return [0, 0, 1, 1, 0, 1], [0, 2, 1, 1, 0, 1]
+
+
+def _scores_labels_12():
+    return [y + 1 for y in _YB], [0.1, 0.8, 0.4, 0.3, 0.9, 0.6, 0.7, 0.55, 0.2, 0.45]
+
+
+def _confident_wrong():
+    return _YB, [1.0, 0.8, 0.4, 0.3, 0.9, 0.6, 0.7, 0.55, 0.2, 0.45]
+
+
+def _ece_scores():
+    r = _rng(0)
+    y = r.integers(0, 2, 200)
+    return y, np.clip(y * 0.3 + r.random(200) * 0.7, 0, 1)
+
+
+def _ece_on_edges():
+    return _YB, [0.3, 0.5, 0.6, 0.5, 0.7, 0.4, 0.5, 0.9, 0.2, 0.55]
+
+
+_YM = [[1, 0, 1], [0, 1, 0], [1, 1, 0], [0, 0, 1], [1, 0, 0], [0, 1, 1], [1, 1, 1], [0, 0, 0]]
+_PM = [[0.9, 0.2, 0.6], [0.3, 0.7, 0.4], [0.8, 0.4, 0.1], [0.2, 0.1, 0.7],
+       [0.6, 0.55, 0.3], [0.1, 0.8, 0.45], [0.7, 0.6, 0.8], [0.3, 0.2, 0.1]]
+
+
+def _multilabel():
+    return _YM, _PM
+
+
+def _multilabel_empty_label():
+    y = np.array(_YM)
+    y[:, 2] = 0
+    return np.hstack([y, np.array(_YM)[:, :1]]), np.hstack([np.array(_PM), np.array(_PM)[:, :1] * 0.9])
+
+
+def _masks_void():
+    t, p = _masks()
+    t = t.copy()
+    t[0, 3, :2] = 255
+    t[1, 3, :] = 255  # the stray prediction of class 2 at (1, 3, 3) is now on an ignored pixel
+    return t, p
+
+
 def _masks():
     t = np.zeros((3, 4, 4), int)
     p = np.zeros((3, 4, 4), int)
@@ -186,6 +246,19 @@ CASES: list[EdgeCase] = [
              reference="huggingface/evaluate#869"),
     EdgeCase("bin-ap", "Average precision", "average_precision", _bin_probs),
     EdgeCase("bin-auroc-500", "AUROC, 500 samples (threshold binning)", "auroc", _bin_500),
+    EdgeCase("bin-mcc-clean", "MCC (control)", "mcc", _bin_scores),
+    EdgeCase("bin-mcc-tie", "MCC, a score exactly 0.5", "mcc", _bin_scores_tie),
+    EdgeCase("bin-mcc-one-class", "MCC, every label and prediction one class", "mcc", _one_class),
+    EdgeCase("bin-kappa-clean", "Cohen's kappa (control)", "cohen_kappa", _bin_scores),
+    EdgeCase("bin-balanced-accuracy", "Balanced accuracy (control)", "balanced_accuracy", _bin_scores),
+    EdgeCase("bin-specificity", "Specificity (control)", "specificity", _bin_scores),
+    EdgeCase("bin-brier-clean", "Brier score (control)", "brier", _bin_scores),
+    EdgeCase("bin-brier-labels-1-2", "Brier score, labels {1, 2}", "brier", _scores_labels_12,
+             reference="huggingface/evaluate#869"),
+    EdgeCase("bin-log-loss-clean", "Log loss (control)", "log_loss", _bin_scores),
+    EdgeCase("bin-log-loss-confident", "Log loss, a probability of exactly 1", "log_loss", _confident_wrong),
+    EdgeCase("bin-ece-clean", "Calibration error (control)", "ece", _ece_scores),
+    EdgeCase("bin-ece-bin-edges", "ECE, confidences on bin edges (0.6 = 9/15)", "ece", _ece_on_edges),
     # classification, multiclass
     EdgeCase("mc-accuracy-default", "Multiclass accuracy, defaults", "accuracy", _mc_labels,
              reference="Lightning-AI/torchmetrics#746"),
@@ -203,6 +276,22 @@ CASES: list[EdgeCase] = [
              {"average": "macro", "zero_division": 1}),
     EdgeCase("mc-top2-ties", "Top-2 accuracy with tied scores", "accuracy", _topk_ties,
              {"top_k": 2, "average": "micro"}),
+    EdgeCase("mc-mcc-clean", "Multiclass MCC (control)", "mcc", _mc_labels),
+    EdgeCase("mc-kappa-quadratic", "Quadratic-weighted kappa (control)", "cohen_kappa", _mc_labels,
+             {"weights": "quadratic"}),
+    EdgeCase("mc-balanced-pred-only-class", "Balanced accuracy, a class only in predictions",
+             "balanced_accuracy", _pred_only_class),
+    EdgeCase("mc-log-loss-logits", "Multiclass log loss on logits", "log_loss", _mc_logits),
+    EdgeCase("mc-ece-logits", "Multiclass ECE on logits", "ece", _mc_logits),
+    # classification, multilabel
+    EdgeCase("ml-accuracy-default", "Multilabel accuracy, defaults", "accuracy", _multilabel),
+    EdgeCase("ml-f1-default", "Multilabel F1, defaults", "f1", _multilabel),
+    EdgeCase("ml-f1-macro", "Multilabel F1, average='macro'", "f1", _multilabel, {"average": "macro"}),
+    EdgeCase("ml-precision-micro", "Multilabel precision, average='micro' (control)", "precision", _multilabel,
+             {"average": "micro"}),
+    EdgeCase("ml-auroc-default", "Multilabel AUROC, defaults", "auroc", _multilabel),
+    EdgeCase("ml-auroc-empty-label", "Multilabel AUROC, a label with no positives", "auroc",
+             _multilabel_empty_label, {"average": "macro"}),
     # regression
     EdgeCase("reg-r2-clean", "R2 (control)", "r2", _reg),
     EdgeCase("reg-mse-clean", "MSE (control)", "mse", _reg),
@@ -219,6 +308,8 @@ CASES: list[EdgeCase] = [
     EdgeCase("seg-iou-dataset", "IoU, aggregation='dataset'", "iou", _masks, {"aggregation": "dataset"}),
     EdgeCase("seg-iou-no-background", "IoU per image, no background", "iou", _masks,
              {"aggregation": "per_image", "include_background": False}),
+    EdgeCase("seg-iou-ignore-255", "IoU, void pixels (255) ignored", "iou", _masks_void,
+             {"aggregation": "dataset", "ignore_index": 255}),
     # text generation
     EdgeCase("text-bleu-default", "BLEU, defaults", "bleu", _text),
     EdgeCase("text-bleu-13a", "BLEU, tokenize='13a'", "bleu", _text, {"tokenize": "13a"}),

@@ -28,7 +28,7 @@ Tests that need a library you haven't installed skip themselves; the Hugging Fac
 
 | File | What it does |
 |---|---|
-| `src/metric_diff/inputs.py` | Validates inputs and infers the task (binary, multiclass, regression, segmentation) |
+| `src/metric_diff/inputs.py` | Validates inputs and infers the task (binary, multiclass, multilabel, regression, segmentation) |
 | `src/metric_diff/backends.py` | One adapter per library, calling it the way a user would |
 | `src/metric_diff/segmentation.py` | Segmentation adapters (Dice, IoU) |
 | `src/metric_diff/text.py` | Text-generation adapters (BLEU, chrF, ROUGE) and their detectors (`TEXT_DETECTORS`) |
@@ -50,6 +50,19 @@ A detector is only useful if it can **prove** its explanation. In `detectors.py`
 5. Add it to `DETECTORS` (`TEXT_DETECTORS`, `RANKING_DETECTORS`). Order matters only when transforms are combined.
 
 Then add a test in `tests/` that shows **both** that the libraries disagree with their defaults **and** that metric-diff reports your cause as confirmed. If the upstream library later fixes the behaviour, the first assertion fails and tells us to update the case.
+
+## Validating on real data
+
+Unit tests and matrix cases use tiny hand-made inputs that trigger one cause each. They prove a detector works; they don't show what happens on real models. A new metric, setting or detector is finished only when it has also been run on real, openly available data and model outputs, through a script in `benchmarks/` that writes `benchmarks/RESULTS_*.md`:
+
+| Script | Data | Covers |
+|---|---|---|
+| `real_data.py` | scikit-learn's bundled datasets (no download) | classification, regression, batching |
+| `hf_data.py` | DistilBERT on SST-2, SegFormer on ADE20K | classification on a fine-tuned model, segmentation |
+| `new_metrics.py` | the above, cached | MCC, kappa, balanced accuracy, specificity, Brier, log loss, ECE, multilabel, `ignore_index` |
+| `text_ranking.py` | opus-mt on WMT14, SummEval, BEIR SciFact (MiniLM and BM25) | BLEU, chrF, ROUGE, NDCG, MAP, MRR, @k |
+
+Prefer small public datasets and models, cache model outputs in `benchmarks/.cache` (not committed), and say in the pull request what the real data showed, including any mismatch metric-diff could not explain.
 
 ## Adding an edge case to the matrix
 
