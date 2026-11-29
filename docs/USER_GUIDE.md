@@ -350,7 +350,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt   # your pinned library versions
-      - uses: DadCoder001/metric-diff@v0.1.0a3
+      - uses: DadCoder001/metric-diff@v0.2.0a1
         with:
           baseline: metric-baseline.json
 ```

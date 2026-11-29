@@ -2,7 +2,7 @@
 
 All notable changes are listed here. This project follows [semantic versioning](https://semver.org/); while the version starts with 0, minor releases may change behaviour.
 
-## Unreleased
+## 0.2.0a1 (2026-11-29)
 
 ### Multilabel classification
 - `y_true` of shape `(n_samples, n_labels)` with 0/1 entries, and `y_pred` of the same shape (labels, probabilities or logits), for `accuracy`, `precision`, `recall`, `f1`, `auroc` and `average_precision`, across sklearn, torchmetrics, torcheval (accuracy, AP), Keras and evaluate.
